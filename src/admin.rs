@@ -104,9 +104,9 @@ pub(crate) fn require_admin(
         |at| registry.namespaces[at].owner.clone(),
     );
     if !capability.allows(&scope) {
-        return Err(Error::Denied(format!(
-            "name: {doing} {prefix:?} needs `{scope}`"
-        )));
+        return Err(Error::Denied(
+            format!("name: {doing} {prefix:?} needs `{scope}`").into(),
+        ));
     }
     at.ok_or_else(|| unclaimed(prefix, None))
 }
@@ -363,9 +363,9 @@ fn claim_error(prefix: &str, error: ClaimError) -> Error {
         // Not InvalidArgument: the prefix is well-formed, it simply belongs to
         // someone else. A caller retrying with the same input will always fail,
         // and the message names the claim standing in the way.
-        ClaimError::Overlaps(existing) => Error::Denied(format!(
-            "name: {prefix:?} overlaps the claimed namespace {existing:?}"
-        )),
+        ClaimError::Overlaps(existing) => Error::Denied(
+            format!("name: {prefix:?} overlaps the claimed namespace {existing:?}").into(),
+        ),
         bad @ ClaimError::ReservedPrefix => Error::InvalidArgument {
             name: "prefix".into(),
             detail: bad.to_string(),

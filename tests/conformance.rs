@@ -1199,10 +1199,15 @@ fn a_claim_overlapping_a_prefix_is_refused_typed() {
         } else {
             "resmud"
         };
-        assert!(
-            err.to_string().contains(&format!("{held:?}")),
-            "{overlapping}: names the claim in the way: {err}"
+        let Error::Denied(denial) = err else {
+            unreachable!("the overlap was asserted to be a denial");
+        };
+        assert_eq!(
+            denial.message(),
+            format!("name: {overlapping:?} overlaps the claimed namespace {held:?}"),
         );
+        // This is a registry conflict, not a missing capability at the kernel floor.
+        assert!(denial.scopes().is_empty());
     }
     assert!(w.writes().is_empty(), "a refused claim writes nothing");
     assert_eq!(w.stored().namespaces.len(), 3);

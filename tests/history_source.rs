@@ -26,7 +26,7 @@ impl Endpoint for Keyed {
         let tenant = tenant_of(inv.capability).ok_or_else(|| Error::Denied("no tenant".into()))?;
         self.0
             .get(tenant)
-            .ok_or_else(|| Error::Denied(format!("no tenant {tenant}")))?
+            .ok_or_else(|| Error::Denied(format!("no tenant {tenant}").into()))?
             .invoke(inv)
             .await
     }

@@ -473,9 +473,9 @@ pub fn delegate() -> AsyncFnEndpoint {
             // The kernel has held the caller to `urn:cap:net:*`; this is the half that
             // names the one host, so a grant for one upstream reaches no other.
             if !inv.capability.allows(&scope) {
-                return Err(Error::Denied(format!(
-                    "name: forwarding {name:?} to {upstream} needs {scope}"
-                )));
+                return Err(Error::Denied(
+                    format!("name: forwarding {name:?} to {upstream} needs {scope}").into(),
+                ));
             }
             let url = upstream_url(&upstream, &name, face, wanted.as_deref(), at.as_ref());
             let get =

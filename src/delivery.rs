@@ -867,7 +867,7 @@ pub(crate) async fn deliver(
             Err(Error::OverBudget { detail }) => {
                 Err(Attempt::Failed(Failure::response_limit(detail)))
             }
-            Err(Error::Denied(why)) => Err(Attempt::Denied(why)),
+            Err(Error::Denied(why)) => Err(Attempt::Denied(why.into_message())),
             Err(other) => Err(Attempt::Unavailable(other)),
             Ok(repr) => Ok(repr),
         };
@@ -943,7 +943,7 @@ fn refusal(cid: &str, attempts: &[(String, Attempt)]) -> Error {
             detail,
         },
         Some(_) => Error::Unavailable(detail),
-        None => Error::Denied(detail),
+        None => Error::Denied(detail.into()),
     }
 }
 
