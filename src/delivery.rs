@@ -801,16 +801,6 @@ pub(crate) async fn deliver(
         .map_err(|e| Error::Endpoint(format!("name: {cid:?} is not a CID: {e}")))?;
     let limits = &config.limits;
     let raw = parsed.codec() == RAW;
-    if inv.now().is_none() {
-        return Err(Error::Unsupported {
-            verb: None,
-            detail: format!(
-                "name: delivering ipfs://{cid} needs the kernel's clock, to hold each gateway \
-                 to {} ms",
-                limits.millis
-            ),
-        });
-    }
     let mut attempts: Vec<(String, Attempt)> = Vec::new();
     for gateway in &config.gateways {
         let scope = crate::tenant::iri_host(gateway).map(|host| format!("urn:cap:net:{host}"));
@@ -825,7 +815,14 @@ pub(crate) async fn deliver(
                 continue;
             }
         }
-        let start = inv.now().expect("checked above");
+        let start = inv.operational_now().ok_or_else(|| Error::Unsupported {
+            verb: None,
+            detail: format!(
+                "name: delivering ipfs://{cid} needs the kernel's clock, to hold each gateway \
+                 to {} ms",
+                limits.millis
+            ),
+        })?;
         let deadline = start.plus_millis(limits.millis);
         let (format, accept) = if raw {
             ("raw", "application/vnd.ipld.raw")
@@ -847,9 +844,6 @@ pub(crate) async fn deliver(
                 ArgRef::Inline(format!("Accept: {accept}\nUser-Agent: ikigai-name\n").into_bytes()),
             );
         let answered = inv.with_not_after(deadline).issue(request).await;
-        let late = inv
-            .now()
-            .is_some_and(|now| now.as_millis() > deadline.as_millis());
         let answered = match answered {
             Err(Error::Unresolved(missing)) if missing.as_str() == HTTP_GET_IRI => {
                 return Err(Error::Unsupported {
@@ -860,10 +854,15 @@ pub(crate) async fn deliver(
                     ),
                 });
             }
-            _ if late => Err(Attempt::Failed(Failure::response_limit(format!(
-                "it took more than the time limit of {} ms",
-                limits.millis
-            )))),
+            _ if inv
+                .operational_now()
+                .is_some_and(|now| now.as_millis() > deadline.as_millis()) =>
+            {
+                Err(Attempt::Failed(Failure::response_limit(format!(
+                    "it took more than the time limit of {} ms",
+                    limits.millis
+                ))))
+            }
             Err(Error::OverBudget { detail }) => {
                 Err(Attempt::Failed(Failure::response_limit(detail)))
             }
