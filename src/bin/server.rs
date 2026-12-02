@@ -100,6 +100,8 @@ mod git;
 #[cfg(feature = "history")]
 #[path = "server/history.rs"]
 mod history;
+#[path = "server/redirect_faces.rs"]
+mod redirect_faces;
 #[cfg(feature = "git")]
 #[path = "server/target_health.rs"]
 mod target_health;
@@ -980,8 +982,21 @@ async fn run(options: Options) -> std::io::Result<()> {
     // it queries through, the shared UI artifacts the page loads (compiled in:
     // nothing is bound at `urn:iki:ui:dir:`), then the filesystem the resolver
     // and the engine read from.
+    // Whatever `Accept` asks, a redirect namespace answers its redirect: see
+    // `server/redirect_faces.rs` (ledger #3774).
+    let registries = if tenants.is_empty() {
+        vec![root.join(&options.registry)]
+    } else {
+        tenants
+            .values()
+            .map(|dir| dir.join(&options.registry))
+            .collect()
+    };
     let mut spaces: Vec<Arc<dyn ikigai_core::Space>> = vec![
-        Arc::new(names),
+        Arc::new(redirect_faces::RedirectFaces::new(
+            Arc::new(names),
+            registries,
+        )),
         Arc::new(ikigai_sparql::space()),
         Arc::new(ikigai_ui::space()),
     ];

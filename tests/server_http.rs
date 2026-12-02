@@ -16,6 +16,8 @@
 //!   the endpoint and came back a `500`; from 0.1.22 the transport negotiates
 //!   against the declared faces first, which is the truthful answer here.
 //! - **`?as=` is honored** (0.1.16 ignored it and answered Turtle).
+//! - **A redirect namespace answers its redirect whatever `Accept` asks** (ledger #3774):
+//!   it has no representation for the door to negotiate, so it is never a `406`.
 //! - **`?description` describes the resource** rather than answering `404`,
 //!   because the template entry declares `path` as its binding (`doc()`), so the
 //!   manifold can drive it.
@@ -42,6 +44,7 @@ const REGISTRY: &str = r#"{"namespaces":[
   {"prefix":"moved","owner":"urn:cap:name:admin:moved","strategy":"redirect","target":"https://moved.example/ns",
    "rules":[{"match":"{x}","target":"https://new.example/{x}","status":301}]},
   {"prefix":"seeother","owner":"urn:cap:name:admin:seeother","strategy":"redirect","target":"https://seeother.example/","status":303},
+  {"prefix":"quietly","owner":"urn:cap:name:admin:quietly","strategy":"redirect","target":"https://quietly.example/","public":false},
   {"prefix":"gone","owner":"urn:cap:name:admin:gone","strategy":"retired","reason":"withdrawn in 2024"}
 ]}"#;
 
@@ -301,6 +304,53 @@ fn a_redirect_answers_its_status_and_a_retired_namespace_is_gone() {
     assert_eq!(page.status, 410, "{}", page.body);
     // An unclaimed name stays a 404: retired is "was here", not "never was".
     assert_eq!(server.get("/nobody/core", None).status, 404);
+}
+
+/// Ledger #3774: a redirect carries no representation, so `Accept` has nothing to choose
+/// between and a redirect namespace answers its redirect whatever is asked for. Before
+/// this, the door negotiated against the two faces the document endpoint declares before
+/// it ever reached the endpoint, so `Accept: application/rdf+xml` was a `406` naming
+/// Turtle and HTML for a path whose only answer is a `Location`.
+#[test]
+fn a_redirect_ignores_accept() {
+    let server = Server::start();
+    for (target, status, location) in [
+        ("/seeother/core", 303, "https://seeother.example/"),
+        ("/moved", 302, "https://moved.example/ns"),
+        ("/moved/thing", 301, "https://new.example/thing"),
+    ] {
+        for accept in [
+            "application/rdf+xml",
+            "application/ld+json",
+            "image/png",
+            "application/rdf+xml;q=0.9, text/turtle;q=0",
+        ] {
+            let got = server.get(target, Some(accept));
+            assert_eq!(got.status, status, "{target} {accept:?}: {}", got.body);
+            assert_eq!(
+                got.location.as_deref(),
+                Some(location),
+                "{target} {accept:?}"
+            );
+        }
+        let asked = server.get(&format!("{target}?as=application/rdf%2Bxml"), None);
+        assert_eq!(asked.status, status, "{target} ?as=: {}", asked.body);
+        assert_eq!(asked.location.as_deref(), Some(location), "{target} ?as=");
+    }
+
+    // A hosted namespace still negotiates at the door: no transreptor is bound here.
+    let refused = server.get("/resmud/core", Some("application/rdf+xml"));
+    assert_eq!(refused.status, 406, "{}", refused.body);
+
+    // A redirect namespace that is not public answers this caller exactly as a name
+    // nobody claims does, so the door's refusal cannot tell the two apart either.
+    let hidden = server.get("/quietly/core", Some("application/rdf+xml"));
+    let unknown = server.get("/nobody/core", Some("application/rdf+xml"));
+    assert_eq!(hidden.location, None, "{}", hidden.body);
+    assert_eq!(
+        (hidden.status, hidden.body.replace("quietly", "NAME")),
+        (unknown.status, unknown.body.replace("nobody", "NAME"))
+    );
 }
 
 /// `/{iri}` resolves a URN or a tag IRI on the tenant, in either form, and

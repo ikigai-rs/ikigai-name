@@ -590,6 +590,67 @@ fn registry_config_and_redirects_are_per_tenant() {
     assert_eq!(server.get(IRIREF, "/resmud/core").status, 200);
 }
 
+/// Ledger #3774: a redirect answers whatever `Accept` asks, on the tenant whose registry
+/// holds it, while a hosted namespace keeps the door's `406` for a face it cannot produce,
+/// even where another tenant redirects the same prefix. An edit that turns the redirect
+/// into a hosted namespace takes effect on the next request.
+#[test]
+fn a_redirect_ignores_accept_on_its_own_tenant_alone() {
+    let root = two_tenants();
+    let redirect = |prefix: &str| {
+        format!(
+            r#"{{"prefix":"{prefix}","owner":"urn:cap:name:admin:{prefix}","strategy":"redirect","target":"https://{prefix}.example/ns"}}"#
+        )
+    };
+    write_registry(
+        &root,
+        URNID,
+        &[
+            hosted("resmud", "urn:file:vocab/core.ttl"),
+            redirect("acme"),
+            redirect("shared"),
+        ],
+        "",
+    );
+    write_registry(
+        &root,
+        IRIREF,
+        &[
+            hosted("resmud", "urn:file:vocab/core.ttl"),
+            hosted("shared", "urn:file:vocab/core.ttl"),
+        ],
+        "",
+    );
+    let server = Server::tenants(&root, &[]);
+    let rdf_xml = [("Accept", "application/rdf+xml")];
+
+    let there = server.get_with(URNID, "/acme/thing", &rdf_xml);
+    assert_eq!(there.status, 302, "{}", there.body);
+    assert_eq!(there.header("location"), Some("https://acme.example/ns"));
+    let elsewhere = server.get_with(IRIREF, "/acme/thing", &rdf_xml);
+    assert_eq!(elsewhere.header("location"), None, "{}", elsewhere.body);
+    assert_ne!(elsewhere.status, 200, "{}", elsewhere.body);
+
+    let hosted_here = server.get_with(IRIREF, "/shared/core", &rdf_xml);
+    assert_eq!(hosted_here.status, 406, "{}", hosted_here.body);
+    assert_eq!(
+        server.get_with(IRIREF, "/resmud/core", &rdf_xml).status,
+        406
+    );
+
+    write_registry(
+        &root,
+        URNID,
+        &[
+            hosted("resmud", "urn:file:vocab/core.ttl"),
+            hosted("acme", "urn:file:vocab/core.ttl"),
+        ],
+        "",
+    );
+    let now_hosted = server.get_with(URNID, "/acme/thing", &rdf_xml);
+    assert_eq!(now_hosted.status, 406, "{}", now_hosted.body);
+}
+
 /// An edit to one tenant's registry changes that tenant alone.
 #[test]
 fn claiming_a_prefix_on_one_tenant_leaves_it_free_on_another() {
