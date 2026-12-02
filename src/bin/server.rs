@@ -365,10 +365,13 @@ impl TenantFiles {
         tenant_of(inv.capability)
             .and_then(|tenant| self.jails.get(tenant))
             .ok_or_else(|| {
-                Error::Denied(format!(
-                    "name: {} is read only on behalf of a tenant",
-                    inv.request.target.as_str()
-                ))
+                Error::Denied(
+                    format!(
+                        "name: {} is read only on behalf of a tenant",
+                        inv.request.target.as_str()
+                    )
+                    .into(),
+                )
             })
     }
 }

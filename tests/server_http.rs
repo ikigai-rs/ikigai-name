@@ -445,7 +445,12 @@ fn every_url_the_page_names_is_served() {
     // The script and the stylesheet: served, and as the type the browser
     // needs (a script served `text/plain` is refused under `nosniff`).
     let scripts = attribute_values(&page.body, "src");
-    assert!(!scripts.is_empty(), "the page loads htmx: {}", page.body);
+    assert_eq!(
+        scripts,
+        ["/-/htmx"],
+        "the page loads shared htmx: {}",
+        page.body
+    );
     for src in &scripts {
         let got = server.get(&resolve(page_path, src), None);
         assert_eq!(got.status, 200, "script {src}: {}", got.body);

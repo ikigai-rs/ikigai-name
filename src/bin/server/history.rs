@@ -192,9 +192,12 @@ impl Endpoint for History {
     async fn invoke(&self, inv: &Invocation<'_>) -> Result<Representation> {
         let tenant = tenant_of(inv.capability).map(str::to_string);
         let site = self.sites.get(&tenant).ok_or_else(|| {
-            Error::Denied(format!(
+            Error::Denied(
+                format!(
                 "name: {HISTORY_IRI} is read only on behalf of a tenant this server answers for"
-            ))
+            )
+                .into(),
+            )
         })?;
         let mut request = Request::new(inv.request.verb, inv.request.target.clone());
         request.args = inv.request.args.clone();

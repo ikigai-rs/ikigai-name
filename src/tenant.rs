@@ -209,7 +209,7 @@ mod tests {
     fn the_kernel_cache_is_partitioned_by_tenant() {
         let source = FnEndpoint::new("registry-source", |inv: &Invocation<'_>| {
             let tenant = tenant_of(inv.capability).ok_or_else(|| {
-                Error::Denied(format!("{REGISTRY_IRI} is read only for a tenant"))
+                Error::Denied(format!("{REGISTRY_IRI} is read only for a tenant").into())
             })?;
             let body = format!(
                 r#"{{"namespaces":[{{"prefix":"resmud","owner":"urn:cap:name:admin:resmud",

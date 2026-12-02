@@ -184,9 +184,10 @@ pub fn space() -> EndpointSpace {
                         url.port_or_known_default(),
                         url.path(),
                     ) {
-                        return Err(Error::Denied(format!(
-                            "name: checking target health for {prefix:?} needs {scope}"
-                        )));
+                        return Err(Error::Denied(
+                            format!("name: checking target health for {prefix:?} needs {scope}")
+                                .into(),
+                        ));
                     }
                 }
                 let mut report = Report {
