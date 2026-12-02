@@ -195,7 +195,7 @@ impl Seen {
         path: &str,
         partition: Partition,
     ) -> Option<Time> {
-        let period = period_of(inv.now()?)?;
+        let period = period_of(inv.operational_now()?)?;
         let end = period_end(&period)?;
         // `resmud/core`, `/resmud/core` and `resmud//core` are one name, to the
         // registry and so here.
@@ -576,19 +576,7 @@ async fn authorized_prefix<'a>(inv: &'a Invocation<'_>) -> Result<&'a str> {
     Ok(prefix)
 }
 
-/// One month's count, and whether it may be cached: only for a past period, once its
-/// set is stored and nothing for it is still buffered, which makes it a pure function
-/// of the atom, under the atom's thread. Anything else is live, including every period
-/// on a kernel with no clock.
-async fn active_names(
-    inv: &Invocation<'_>,
-    seen: &Seen,
-    prefix: &str,
-    period: &str,
-) -> Result<(usize, bool)> {
-    active_partition(inv, seen, prefix, period, Partition::Active).await
-}
-
+/// One month's count, and whether it comes entirely from a stored set.
 async fn active_partition(
     inv: &Invocation<'_>,
     seen: &Seen,
@@ -605,14 +593,10 @@ async fn active_partition(
         partition,
     };
     let pending = seen.pending(&key);
-    let past = inv
-        .now()
-        .and_then(period_of)
-        .is_some_and(|current| period < current.as_str());
-    let settled = past && stored.is_some() && pending.is_empty();
+    let stored_only = stored.is_some() && pending.is_empty();
     let mut names = stored.map(|(set, _)| set.names).unwrap_or_default();
     names.extend(pending);
-    Ok((names.len(), settled))
+    Ok((names.len(), stored_only))
 }
 
 pub(crate) fn text_answer(body: String) -> Representation {
@@ -734,7 +718,15 @@ pub(crate) fn partition_count(seen: Arc<Seen>, kind: CountKind) -> AsyncFnEndpoi
                 CountKind::Miss => Partition::Miss,
                 CountKind::Active => Partition::Active,
             };
-            let (count, settled) = active_partition(inv, &seen, prefix, period, partition).await?;
+            let (count, stored_only) =
+                active_partition(inv, &seen, prefix, period, partition).await?;
+            // The month is in the request. Time only decides whether its stored count
+            // has settled enough to cache. Current, future and clockless counts stay live.
+            let settled = stored_only
+                && inv
+                    .operational_now()
+                    .and_then(period_of)
+                    .is_some_and(|current| period < current.as_str());
             let answer = if wanted == TEXT_TURTLE {
                 observation(
                     inv.request.target.as_str(),
@@ -778,7 +770,8 @@ pub(crate) fn report(seen: Arc<Seen>) -> AsyncFnEndpoint {
             }
             let mut lines = String::new();
             for period in periods {
-                let (count, _) = active_names(inv, &seen, prefix, &period).await?;
+                let (count, _) =
+                    active_partition(inv, &seen, prefix, &period, Partition::Active).await?;
                 lines.push_str(&format!("{period}\t{count}\n"));
             }
             Ok(text_answer(lines))

@@ -301,11 +301,12 @@ fn config(extra: &str) -> String {
 }
 
 fn json_source(name: &'static str, json: String) -> FnEndpoint {
-    FnEndpoint::new(name, move |_: &Invocation<'_>| {
-        Ok(Representation::new(
-            ReprType::new("application/json"),
-            json.as_bytes().to_vec(),
-        ))
+    FnEndpoint::new(name, move |inv: &Invocation<'_>| {
+        Ok(
+            Representation::new(ReprType::new("application/json"), json.as_bytes().to_vec())
+                .cacheable()
+                .depends_on(inv.request.target.as_str()),
+        )
     })
 }
 
@@ -405,6 +406,42 @@ fn multiblock_txt_reconstructs_from_a_verified_car() {
         .headers
         .iter()
         .any(|(k, v)| k == "Accept" && v.starts_with("application/vnd.ipld.car; version=1")));
+}
+
+#[test]
+fn a_verified_document_is_served_from_cache() {
+    // Isolate delivery's cache policy from the HTTP client's freshness policy.
+    let space =
+        ikigai_name::space()
+            .bind(
+                Exact::new(REGISTRY_IRI),
+                json_source("registry-source", default_registry()),
+            )
+            .bind(
+                Exact::new(DELIVERY_SOURCE_IRI),
+                json_source("delivery-source", config("")),
+            )
+            .bind(
+                Exact::new("urn:http:get"),
+                FnEndpoint::new("canned-car", |_: &Invocation<'_>| {
+                    Ok(Representation::new(
+                        ReprType::new("application/vnd.ipld.car"),
+                        multiblock_car(),
+                    )
+                    .cacheable()
+                    .depends_on("urn:test:canned-car"))
+                }),
+            );
+    let kernel = Kernel::new(Arc::new(space)).with_clock(Arc::new(Manual::default()));
+    let request = Request::new(Verb::Source, Iri::parse("urn:name:document").unwrap())
+        .with_arg("path", ArgRef::Inline(b"files/multiblock.txt".to_vec()));
+    let cap = granted();
+
+    let first = block_on(kernel.issue(request.clone(), &cap)).unwrap();
+    assert_eq!(entity(&first).1, multiblock_bytes());
+    assert!(kernel.is_cached(&request, &cap));
+    let second = block_on(kernel.issue(request, &cap)).unwrap();
+    assert_eq!(second.bytes, first.bytes);
 }
 
 #[test]

@@ -258,6 +258,9 @@ fn a_period_boundary_starts_a_new_count() {
     w.resolve("resmud/core").unwrap();
     w.resolve("resmud/other").unwrap();
     w.doc("resmud/core").unwrap();
+    let request = Request::new(Verb::Source, iri("urn:name:doc:resmud/core"));
+    let cap = Capability::scoped(Vec::<String>::new());
+    assert!(w.kernel.is_cached(&request, &cap));
     let reads = w.vocab_reads.load(Ordering::SeqCst);
     w.doc("resmud/core").unwrap();
     assert_eq!(
@@ -267,6 +270,7 @@ fn a_period_boundary_starts_a_new_count() {
     );
 
     w.at(DECEMBER);
+    assert!(!w.kernel.is_cached(&request, &cap));
     assert_eq!(w.count("resmud", "2026-12"), "0\n");
     w.resolve("resmud/core").unwrap();
     w.doc("resmud/core").unwrap();
@@ -319,6 +323,14 @@ fn a_type_nothing_converts_to_is_not_counted() {
 #[test]
 fn a_redirected_name_counts() {
     let w = World::new();
+    assert_eq!(
+        w.resolve("acme/thing").unwrap(),
+        "acme\tredirect\thttps://acme.example/ns\t302\n"
+    );
+    let request = Request::new(Verb::Source, iri("urn:name:resolve"))
+        .with_arg("path", ArgRef::Inline(b"acme/thing".to_vec()));
+    let cap = Capability::scoped(Vec::<String>::new());
+    assert!(w.kernel.is_cached(&request, &cap));
     assert_eq!(
         w.resolve("acme/thing").unwrap(),
         "acme\tredirect\thttps://acme.example/ns\t302\n"
