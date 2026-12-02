@@ -1177,6 +1177,31 @@ impl Forge {
     }
 }
 
+/// The `Authorization` value that carries a forge token, built by `ikigai_http::auth`
+/// rather than by hand. The refusal names the rule, never the token.
+#[cfg(feature = "git")]
+fn bearer_authorization(token: &str) -> Result<String> {
+    ikigai_http::auth::bearer(token)
+        .map(|authorization| authorization.into_string())
+        .map_err(|e| Error::InvalidArgument {
+            name: "token".into(),
+            detail: format!(
+                "the token is not usable as a Bearer credential ({})",
+                e.code()
+            ),
+        })
+}
+
+/// Without the `git` feature this build links no `ikigai-http`, so it has nothing to
+/// build a Bearer header with, and it refuses a token rather than hand-roll one.
+#[cfg(not(feature = "git"))]
+fn bearer_authorization(_token: &str) -> Result<String> {
+    Err(Error::InvalidArgument {
+        name: "token".into(),
+        detail: "this build sends no token to a forge: it needs the git feature".into(),
+    })
+}
+
 async fn http_get(inv: &Invocation<'_>, url: &str, token: Option<&str>) -> Result<Representation> {
     let mut request = Request::new(Verb::Source, parsed_iri(HTTP_GET_IRI)?)
         .with_arg("url", ArgRef::Inline(url.as_bytes().to_vec()))
@@ -1193,7 +1218,7 @@ async fn http_get(inv: &Invocation<'_>, url: &str, token: Option<&str>) -> Resul
     if let Some(token) = token {
         request = request.with_arg(
             "authorization",
-            ArgRef::Inline(format!("Bearer {token}").into_bytes()),
+            ArgRef::Inline(bearer_authorization(token)?.into_bytes()),
         );
     }
     inv.issue(request).await.map_err(|e| match e {
