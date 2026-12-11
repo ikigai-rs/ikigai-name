@@ -536,6 +536,9 @@ like any path. `/-/resolution/iri/{iri}` answers the resolution as data, which i
 resolver reads. A `redirect` answers its status with a `Location`, and a retired
 namespace answers `410 Gone` with its reason, where a name nobody claims answers `404`.
 
+A proposed design for names pinned to a version and citations appears in
+[Following and pinned names](docs/design/version-links.md). It is not implemented.
+
 ## As of a date
 
 `urn:name:document`, `urn:name:resolve` and `urn:name:registry` take `as-of`:
