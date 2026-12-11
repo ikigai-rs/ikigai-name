@@ -4,9 +4,9 @@
 //! Ed25519 signature, checked by [`delegation::repoint`] against the key pinned on the
 //! namespace (`recovery`) and the head already stored. A caller with no grant can re-point
 //! with a valid log and cannot with an invalid one. Because anyone may call it, it is
-//! bounded: a log holds at most [`MAX_RECORDS`] records and [`MAX_LOG_BYTES`] bytes, and
-//! each namespace takes a limited number of attempts per window ([`RateLimit`]), counting
-//! refused attempts too, so garbage cannot be tried for free.
+//! bounded: a log holds at most [`MAX_RECORDS`] records and [`MAX_LOG_BYTES`] bytes, each
+//! caller takes a limited number of attempts per window ([`RateLimit`]), refused ones
+//! included, and each namespace has a larger ceiling that only verified writes count against.
 //!
 //! The log comes inline as `log` (a JSON array of records) or from `from`, an IRI the
 //! caller's own capability may source (where the holder published it: their site, a git
@@ -37,13 +37,24 @@ pub const MAX_LOG_BYTES: usize = 128 * 1024;
 
 const XSD_STRING: &str = "http://www.w3.org/2001/XMLSchema#string";
 
-/// How many attempts one namespace takes in a window.
+/// How often the Sink may be tried.
+///
+/// Two limits. Each **caller** (the principal its capability carries, or one shared
+/// "anonymous" bucket when it carries none) takes `attempts` per `window` for each
+/// namespace, refused attempts included, so junk logs cost the sender and nobody else.
+/// Each **namespace** takes at most `ceiling` stored changes per `ceiling_window`, and
+/// only a log whose signature verified and that moved the head counts, so a stranger's
+/// refused writes can never use it up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RateLimit {
-    /// Attempts allowed in `window`.
+    /// Attempts one caller may make for one namespace in `window`.
     pub attempts: usize,
-    /// The window.
+    /// The caller's window.
     pub window: Duration,
+    /// Verified writes one namespace takes in `ceiling_window`.
+    pub ceiling: usize,
+    /// The namespace's window.
+    pub ceiling_window: Duration,
 }
 
 impl Default for RateLimit {
@@ -51,27 +62,71 @@ impl Default for RateLimit {
         RateLimit {
             attempts: 6,
             window: Duration::from_secs(60),
+            ceiling: 30,
+            ceiling_window: Duration::from_secs(3600),
         }
     }
 }
 
+/// The bucket for a caller that carries no principal.
+const ANONYMOUS: &str = "anonymous";
+
 #[derive(Default)]
-struct Attempts(Mutex<HashMap<String, Vec<Instant>>>);
+struct Attempts {
+    /// Attempts by (namespace, caller).
+    callers: Mutex<HashMap<(String, String), Vec<Instant>>>,
+    /// Verified writes by namespace.
+    writes: Mutex<HashMap<String, Vec<Instant>>>,
+}
+
+fn wait(seen: &[Instant], now: Instant, window: Duration) -> Duration {
+    window.saturating_sub(now.duration_since(seen[0]))
+}
 
 impl Attempts {
-    /// Record an attempt for `namespace`, or say how long until one is allowed.
-    fn take(&self, namespace: &str, limit: RateLimit) -> std::result::Result<(), Duration> {
+    /// Record an attempt by `caller` for `namespace`, or say how long until one is allowed.
+    fn take(
+        &self,
+        namespace: &str,
+        caller: &str,
+        limit: RateLimit,
+    ) -> std::result::Result<(), Duration> {
         let now = Instant::now();
-        let mut all = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        // Names nobody claims are rejected before this point, so the map is bounded by
-        // the registry.
-        let seen = all.entry(namespace.to_owned()).or_default();
+        let mut all = self.callers.lock().unwrap_or_else(|e| e.into_inner());
+        // A caller idle for a window is forgotten, so the map follows live callers.
+        all.retain(|_, seen| {
+            seen.last()
+                .is_some_and(|at| now.duration_since(*at) < limit.window)
+        });
+        let seen = all
+            .entry((namespace.to_owned(), caller.to_owned()))
+            .or_default();
         seen.retain(|at| now.duration_since(*at) < limit.window);
         if seen.len() >= limit.attempts {
-            return Err(limit.window.saturating_sub(now.duration_since(seen[0])));
+            return Err(wait(seen, now, limit.window));
         }
         seen.push(now);
         Ok(())
+    }
+
+    /// Whether `namespace` may take another verified write.
+    fn room(&self, namespace: &str, limit: RateLimit) -> std::result::Result<(), Duration> {
+        let now = Instant::now();
+        let mut all = self.writes.lock().unwrap_or_else(|e| e.into_inner());
+        let seen = all.entry(namespace.to_owned()).or_default();
+        seen.retain(|at| now.duration_since(*at) < limit.ceiling_window);
+        if seen.len() >= limit.ceiling {
+            return Err(wait(seen, now, limit.ceiling_window));
+        }
+        Ok(())
+    }
+
+    /// Count a verified write against `namespace`.
+    fn wrote(&self, namespace: &str) {
+        let mut all = self.writes.lock().unwrap_or_else(|e| e.into_inner());
+        all.entry(namespace.to_owned())
+            .or_default()
+            .push(Instant::now());
     }
 }
 
@@ -144,14 +199,15 @@ pub fn repoint_limited(limit: RateLimit) -> AsyncFnEndpoint {
                     format!("name: {prefix:?} pins no recovery key, so it cannot be re-pointed by a log"),
                 ));
             };
-            if let Err(wait) = attempts.take(&prefix, limit) {
+            let caller = inv.capability.principal().unwrap_or(ANONYMOUS);
+            if let Err(wait) = attempts.take(&prefix, caller, limit) {
                 return Err(Error::RetryAfter {
                     delay: Some(wait),
                     detail: format!(
-                        "name: rate limited: {:?} takes {} attempts per {} seconds",
-                        prefix,
+                        "name: rate limited: a caller takes {} attempts per {} seconds for {:?}",
                         limit.attempts,
-                        limit.window.as_secs()
+                        limit.window.as_secs(),
+                        prefix
                     ),
                 });
             }
@@ -187,6 +243,19 @@ pub fn repoint_limited(limit: RateLimit) -> AsyncFnEndpoint {
                     head.seq, head.resolver
                 ))),
                 Repoint::Moved(head) => {
+                    // Only a log that verified and moves the head reaches here, so a
+                    // stranger's refused logs never count against the ceiling.
+                    if let Err(wait) = attempts.room(&prefix, limit) {
+                        return Err(Error::RetryAfter {
+                            delay: Some(wait),
+                            detail: format!(
+                                "name: rate limited: {:?} takes {} changes per {} seconds",
+                                prefix,
+                                limit.ceiling,
+                                limit.ceiling_window.as_secs()
+                            ),
+                        });
+                    }
                     registry.namespaces[at].head = Some(StoredHead::of(&head));
                     let body = serde_json::to_vec_pretty(&registry)
                         .map_err(|e| Error::Endpoint(format!("name: {e}")))?;
@@ -204,6 +273,7 @@ pub fn repoint_limited(limit: RateLimit) -> AsyncFnEndpoint {
                     } else {
                         inv.issue(write).await?;
                     }
+                    attempts.wrote(&prefix);
                     Ok(message(format!(
                         "repointed {prefix}\t{}\t{}\n",
                         head.seq, head.resolver
@@ -305,10 +375,12 @@ mod tests {
                     *current = String::from_utf8_lossy(inv.inline_arg("content")?).into_owned();
                     return Ok(message("stored".into()));
                 }
+                // Cacheable, so urn:name:resolve is cached and a re-point has something to cut.
                 Ok(Representation::new(
                     ReprType::new("application/json"),
                     current.clone().into_bytes(),
-                ))
+                )
+                .cacheable())
             })
         }
     }
@@ -339,17 +411,30 @@ mod tests {
     }
 
     fn call(k: &Kernel, target: &str, args: &[(&str, &str)]) -> Result<String> {
+        call_as(k, &nobody(), target, args)
+    }
+
+    fn call_as(
+        k: &Kernel,
+        who: &Capability,
+        target: &str,
+        args: &[(&str, &str)],
+    ) -> Result<String> {
         let mut request = Request::new(Verb::Sink, Iri::parse(target).unwrap());
         for (name, value) in args {
             request = request.with_arg(*name, ArgRef::Inline(value.as_bytes().to_vec()));
         }
-        let repr = block_on(k.issue(request, &nobody()))?;
+        let repr = block_on(k.issue(request, who))?;
         Ok(String::from_utf8(repr.bytes.to_vec()).unwrap())
     }
 
     fn resolve(k: &Kernel) -> String {
+        resolve_path(k, "acme/x")
+    }
+
+    fn resolve_path(k: &Kernel, path: &str) -> String {
         let request = Request::new(Verb::Source, Iri::parse("urn:name:resolve").unwrap())
-            .with_arg("path", ArgRef::Inline(b"acme/x".to_vec()));
+            .with_arg("path", ArgRef::Inline(path.as_bytes().to_vec()));
         let repr = block_on(k.issue(request, &Capability::root())).expect("resolves");
         String::from_utf8(repr.bytes.to_vec()).unwrap()
     }
@@ -417,8 +502,19 @@ mod tests {
     fn a_cached_answer_changes_after_a_re_point() {
         let store = Store::with_pin();
         let k = kernel(&store);
+        let old = "acme\tredirect\thttps://old.example/x\t302\n";
+        // The path below the prefix is kept, even for the original target's rules-free answer.
         assert_eq!(resolve(&k), "acme\tredirect\thttps://old.example/\t302\n");
+        // Change the store behind the kernel's back: the answer stays the old one, which
+        // proves it is served from cache (and that the test can tell a cut from none).
+        let pin = RecoveryKey::from_secret(&SECRET);
+        *store.0.lock().unwrap() = format!(
+            r#"{{"namespaces":[{{"prefix":"acme","owner":"urn:cap:name:admin:acme",
+            "strategy":"redirect","target":"https://moved.example/","recovery":"{pin}"}}]}}"#
+        );
         assert_eq!(resolve(&k), "acme\tredirect\thttps://old.example/\t302\n");
+        let _ = old;
+        // A re-point is a write through the kernel: it cuts, and the next resolve is new.
         let l = log(&["https://new.example/"]);
         call(
             &k,
@@ -426,7 +522,11 @@ mod tests {
             &[("namespace", "acme"), ("log", &json(&l))],
         )
         .unwrap();
-        assert_eq!(resolve(&k), "acme\tredirect\thttps://new.example/\t302\n");
+        let first = resolve(&k);
+        assert!(
+            first.starts_with("acme\tredirect\thttps://new.example/x\t302\thead:0:sha256:"),
+            "{first}"
+        );
         let l = log(&["https://new.example/", "https://newer.example/"]);
         call(
             &k,
@@ -434,7 +534,80 @@ mod tests {
             &[("namespace", "acme"), ("log", &json(&l))],
         )
         .unwrap();
-        assert_eq!(resolve(&k), "acme\tredirect\thttps://newer.example/\t302\n");
+        let second = resolve(&k);
+        assert!(
+            second.starts_with("acme\tredirect\thttps://newer.example/x\t302\thead:1:sha256:"),
+            "{second}"
+        );
+        assert_ne!(first, second, "the head's seq and digest change the answer");
+    }
+
+    #[test]
+    fn the_answer_carries_the_heads_seq_and_digest_even_for_the_same_resolver() {
+        let store = Store::with_pin();
+        let k = kernel(&store);
+        let same = log(&["https://same.example/"]);
+        call(
+            &k,
+            "urn:name:repoint",
+            &[("namespace", "acme"), ("log", &json(&same))],
+        )
+        .unwrap();
+        let before = resolve(&k);
+        let again = log(&["https://same.example/", "https://same.example/"]);
+        call(
+            &k,
+            "urn:name:repoint",
+            &[("namespace", "acme"), ("log", &json(&again))],
+        )
+        .unwrap();
+        let after = resolve(&k);
+        assert_ne!(before, after, "{before} / {after}");
+        let head = store.read().namespaces[0].head.clone().unwrap();
+        assert!(
+            after.contains(&format!("head:1:{}", head.digest)),
+            "{after}"
+        );
+    }
+
+    #[test]
+    fn a_delegated_name_keeps_its_path() {
+        let store = Store::with_pin();
+        let k = kernel(&store);
+        let l = log(&["https://new.example/"]);
+        call(
+            &k,
+            "urn:name:repoint",
+            &[("namespace", "acme"), ("log", &json(&l))],
+        )
+        .unwrap();
+        let target = |path: &str| {
+            resolve_path(&k, path)
+                .split('\t')
+                .nth(2)
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(target("acme"), "https://new.example/");
+        assert_eq!(target("acme/term"), "https://new.example/term");
+        assert_eq!(target("acme/deep/term"), "https://new.example/deep/term");
+        assert_eq!(
+            target("acme/a b/caf\u{e9}/100%"),
+            "https://new.example/a%20b/caf%C3%A9/100%25"
+        );
+        // A resolver with a path of its own is extended, not replaced.
+        let nested = log(&["https://new.example/", "https://new.example/names"]);
+        call(
+            &k,
+            "urn:name:repoint",
+            &[("namespace", "acme"), ("log", &json(&nested))],
+        )
+        .unwrap();
+        assert_eq!(
+            target("acme/deep/term"),
+            "https://new.example/names/deep/term"
+        );
+        assert_eq!(target("acme"), "https://new.example/names");
     }
 
     #[test]
@@ -499,27 +672,99 @@ mod tests {
         assert!(err.to_string().contains("over the bound"), "{err}");
     }
 
+    fn person(name: &str) -> Capability {
+        nobody()
+            .with_principal(&format!("urn:test:person:{name}"))
+            .unwrap()
+    }
+
     #[test]
-    fn attempts_are_rate_limited_and_the_refusal_says_so() {
+    fn attempts_are_limited_per_caller_and_the_refusal_says_so() {
         let store = Store::with_pin();
         let k = kernel(&store);
         let allowed = RateLimit::default().attempts;
         let args = [("namespace", "acme"), ("log", "[]")];
+        let stranger = person("stranger");
         for _ in 0..allowed {
-            let err = call(&k, "urn:name:repoint", &args).expect_err("empty log");
+            let err = call_as(&k, &stranger, "urn:name:repoint", &args).expect_err("empty log");
             assert!(matches!(err, Error::Denied(_)), "{err:?}");
         }
-        let err = call(&k, "urn:name:repoint", &args).expect_err("third attempt");
+        let err = call_as(&k, &stranger, "urn:name:repoint", &args).expect_err("over the rate");
         assert!(matches!(err, Error::RetryAfter { .. }), "{err:?}");
         assert!(err.to_string().contains("rate limited"), "{err}");
-        // A per-endpoint limit of two, to show the knob is the endpoint's.
+        // The stranger's refused writes do not stop the holder's valid one.
+        let good = json(&log(&["https://new.example/"]));
+        let out = call_as(
+            &k,
+            &person("holder"),
+            "urn:name:repoint",
+            &[("namespace", "acme"), ("log", &good)],
+        )
+        .expect("the holder is not locked out");
+        assert!(out.starts_with("repointed acme"), "{out}");
+        // Callers with no principal share one bucket, apart from the named ones.
+        for _ in 0..allowed {
+            call(&k, "urn:name:repoint", &args).expect_err("empty log");
+        }
+        let err = call(&k, "urn:name:repoint", &args).expect_err("anonymous bucket");
+        assert!(matches!(err, Error::RetryAfter { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn the_namespace_ceiling_counts_only_verified_writes_and_still_holds() {
         let limited = Attempts::default();
         let two = RateLimit {
             attempts: 2,
             window: Duration::from_secs(600),
+            ceiling: 2,
+            ceiling_window: Duration::from_secs(600),
         };
-        assert!(limited.take("a", two).is_ok() && limited.take("a", two).is_ok());
-        assert!(limited.take("a", two).is_err() && limited.take("b", two).is_ok());
+        assert!(limited.take("a", "x", two).is_ok() && limited.take("a", "x", two).is_ok());
+        assert!(limited.take("a", "x", two).is_err());
+        assert!(limited.take("a", "y", two).is_ok(), "another caller");
+        assert!(limited.take("b", "x", two).is_ok(), "another namespace");
+        // Attempts never touch the ceiling.
+        assert!(limited.room("a", two).is_ok());
+        limited.wrote("a");
+        assert!(limited.room("a", two).is_ok());
+        limited.wrote("a");
+        assert!(limited.room("a", two).is_err());
+        assert!(limited.room("b", two).is_ok());
+
+        // Through the endpoint: many callers, each within their own limit, all valid.
+        let store = Store::with_pin();
+        let k = {
+            let space = ikigai_core::EndpointSpace::new()
+                .bind(Exact::new(REGISTRY_IRI), store.endpoint())
+                .bind(
+                    Exact::new(REPOINT_IRI),
+                    repoint_limited(RateLimit {
+                        attempts: 6,
+                        window: Duration::from_secs(60),
+                        ceiling: 2,
+                        ceiling_window: Duration::from_secs(3600),
+                    }),
+                );
+            Kernel::new(Arc::new(space))
+        };
+        for (n, caller) in ["a", "b", "c"].iter().enumerate() {
+            let hosts: Vec<String> = (0..=n).map(|i| format!("https://h{i}.example/")).collect();
+            let hosts: Vec<&str> = hosts.iter().map(String::as_str).collect();
+            let l = json(&log(&hosts));
+            let result = call_as(
+                &k,
+                &person(caller),
+                "urn:name:repoint",
+                &[("namespace", "acme"), ("log", &l)],
+            );
+            if n < 2 {
+                result.expect("under the ceiling");
+            } else {
+                let err = result.expect_err("over the ceiling");
+                assert!(matches!(err, Error::RetryAfter { .. }), "{err:?}");
+                assert!(err.to_string().contains("changes per"), "{err}");
+            }
+        }
     }
 
     #[test]
@@ -535,9 +780,10 @@ mod tests {
         )
         .expect("fetched");
         assert!(out.contains("https://fetched.example/"), "{out}");
-        assert_eq!(
-            resolve(&k),
-            "acme\tredirect\thttps://fetched.example/\t302\n"
+        assert!(
+            resolve(&k).starts_with("acme\tredirect\thttps://fetched.example/x\t302\t"),
+            "{}",
+            resolve(&k)
         );
     }
 

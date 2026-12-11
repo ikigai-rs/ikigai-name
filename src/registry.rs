@@ -205,18 +205,20 @@ impl Namespace {
         else {
             return None;
         };
-        if let Some(head) = &self.head {
-            return Some(Redirection {
-                target: head.resolver.clone(),
-                status: *status,
-                rule: None,
-            });
-        }
         let (_, wanted) = name_segments(path);
         let wanted: Vec<&str> = wanted.iter().map(String::as_str).collect();
         let below = wanted
             .get(name_segments(&self.prefix).1.len()..)
             .unwrap_or(&[]);
+        if let Some(head) = &self.head {
+            // The holder's resolver keeps the path below the prefix, joined the way a
+            // rule joins a capture.
+            return Some(Redirection {
+                target: crate::rules::append_path(&head.resolver, below),
+                status: *status,
+                rule: None,
+            });
+        }
         let answered = rules.iter().find_map(|rule| {
             rule.rewrite(below).map(|target| Redirection {
                 target,

@@ -86,6 +86,10 @@ name:cid a rdf:Property ; rdfs:domain name:Resolution ;
     rdfs:label "CID" ; rdfs:comment "For content, the content identifier, as a lowercase base32 CIDv1." .
 name:gateway a rdf:Property ; rdfs:domain name:Resolution ;
     rdfs:label "gateway" ; rdfs:comment "For public content, where the tenant's HTTPS gateway serves it: a retrieval hint, not its identity." .
+name:headSeq a rdf:Property ; rdfs:domain name:Resolution ;
+    rdfs:label "head sequence" ; rdfs:comment "For a delegated namespace, the sequence number of the stored delegation head that answered." .
+name:headDigest a rdf:Property ; rdfs:domain name:Resolution ;
+    rdfs:label "head digest" ; rdfs:comment "For a delegated namespace, the digest of the stored delegation head that answered." .
 name:mediaType a rdf:Property ; rdfs:domain name:Resolution ;
     rdfs:label "media type" ; rdfs:comment "For content, the media type its owner declares." .
 "#;
@@ -126,6 +130,13 @@ pub struct Resolution {
     /// For content, the media type its owner declares, if one does.
     #[serde(rename = "media-type", skip_serializing_if = "Option::is_none")]
     pub media_type: Option<String>,
+    /// For a delegated namespace, the `seq` of the stored head that answered, so a cache
+    /// key or `ETag` changes when the head does.
+    #[serde(rename = "head-seq", skip_serializing_if = "Option::is_none")]
+    pub head_seq: Option<u64>,
+    /// For a delegated namespace, the digest of the stored head that answered.
+    #[serde(rename = "head-digest", skip_serializing_if = "Option::is_none")]
+    pub head_digest: Option<String>,
 }
 
 impl Resolution {
@@ -138,6 +149,9 @@ impl Resolution {
         }
         if let Some(rule) = &self.rule {
             line.push_str(&format!("\t{rule}"));
+        }
+        if let (Some(seq), Some(digest)) = (self.head_seq, &self.head_digest) {
+            line.push_str(&format!("\thead:{seq}:{digest}"));
         }
         line.push('\n');
         line
@@ -186,6 +200,12 @@ impl Resolution {
         }
         if let Some(media_type) = &self.media_type {
             field("mediaType", literal(media_type));
+        }
+        if let Some(seq) = self.head_seq {
+            field("headSeq", seq.to_string());
+        }
+        if let Some(digest) = &self.head_digest {
+            field("headDigest", literal(digest));
         }
         out.push_str(" .\n");
         out
@@ -361,6 +381,8 @@ pub(crate) fn resolution(
         gateway: content.0,
         media_type: content.1,
         cid: content.2,
+        head_seq: namespace.head.as_ref().map(|h| h.seq),
+        head_digest: namespace.head.as_ref().map(|h| h.digest.clone()),
     })
 }
 
