@@ -185,7 +185,8 @@ pub enum DelegationError {
     Fork {
         /// The namespace.
         namespace: String,
-        /// The `seq` at which the two disagree.
+        /// The held head's `seq`: the record the log holds differently. The resolver keeps only
+        /// the head, not earlier records, so it cannot say whether the logs diverged sooner.
         seq: u64,
     },
 }
@@ -600,6 +601,24 @@ mod tests {
             }
         );
         assert!(reason(err).contains("the namespace stays where it is"));
+    }
+
+    #[test]
+    fn a_leaked_pin_rewrites_for_a_fresh_resolver() {
+        let pin = key(&HOLDER);
+        // Whoever holds the pinned key signs a different record 0 pointing elsewhere.
+        let thief = Delegation::signed(
+            &HOLDER,
+            "resmud",
+            None,
+            "https://thief.example/",
+            &key(&ROTATED),
+        );
+        let outcome = repoint(None, &pin, "resmud", &[thief]).unwrap();
+        match outcome {
+            Repoint::Moved(head) => assert_eq!(head.resolver, "https://thief.example/"),
+            other => panic!("a resolver with no head accepts the log: {other:?}"),
+        }
     }
 
     #[test]

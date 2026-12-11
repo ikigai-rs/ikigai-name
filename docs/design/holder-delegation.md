@@ -109,13 +109,20 @@ whose current key leaks can rotate it before the thief does, but cannot undo a r
 thief made first. Adding a second, cold key that ranks higher is the obvious next step. It is
 left out until the single-key form has been used.
 
+The limit, stated plainly: the pinned seq-0 key can sign a different log from record 0 at any
+time. Any resolver that holds no later head accepts it (`repoint(None, …)`), so rotating
+protects only resolvers that already hold the newer head. A leaked pin can be recovered only by
+changing the pin at the registry. The test `a_leaked_pin_rewrites_for_a_fresh_resolver` pins
+this behavior.
+
 ## Cached answers on re-point
 
 - A resolver stores the head it accepted, not the answer it derived. An answer from a
   delegated namespace carries the head's `seq` and digest, so a cache key or `ETag` changes when
   the head changes.
 - In ikigai, storing a new head is a write to the resource the answer was read from, and that
-  write cuts the golden thread. The next resolve reads the new head. No answer derived from the
+  write cuts a dependency (the kernel cuts a write's own target). It is not a golden thread: that
+  term is for a name someone declares and cuts explicitly. The next resolve reads the new head. No answer derived from the
   old head is served after the write.
 - HTTP answers for a delegated namespace are redirects. They should be `307`, or `302` with a
   short `max-age`, and never `301` or `308`. A browser keeps a permanent redirect with no expiry,
@@ -134,6 +141,17 @@ anywhere: their own site, a git repository, or IPFS. Any resolver that holds the
 `verify`, or `repoint` against the head it holds, and follows the new `resolver`. Nothing in
 that path calls this deployment. The tests in `src/delegation.rs` do exactly this, with no
 registry, kernel or network.
+
+## Decisions
+
+Accepted on 2026-12-11:
+
+- **A. One pinned key.** The limit is stated above. A higher-ranked cold key with an undo window
+  is deferred.
+- **B. The re-point Sink is gated by the holder's signature alone**, with no capability. Because
+  anyone can call it, it carries a bound on log length or size and a rate limit.
+- **C. This pull request merges as part 1.** The wiring (the registry pin field, the stored-head
+  strategy, the Sink, and log fetch) is filed as a follow-up item.
 
 ## Not built
 
