@@ -53,7 +53,11 @@ claim. Adapted from the [ACCESSIBILITY.md template](https://github.com/mgifford/
   what would (`"x" cannot administer a namespace: an owner is a capability that begins
   `urn:cap:name:admin:` and goes on to name something, such as `urn:cap:name:admin:staff`; leave
   it out to use the namespace's own`). A refusal to administer names the capability the registry
-  records as its owner. A `content` name answers no document without a gateway, and says
+  records as its owner. A delegation log that is refused (`src/delegation.rs`) names the namespace and the record
+  by its number, and says why (`name: the delegation log for "x" is refused: record 1 is not
+  signed by ed25519:<hex>, the key record 0 names`). A log that would move a namespace back
+  says so and asks for the whole log, and one that disagrees with the head already held says
+  that the namespace stays where it is. A `content` name answers no document without a gateway, and says
   where its record is (`name: "x" names the IPFS content ipfs://<cid>, and this host serves no
   bytes for it; read its resolution at urn:name:resolution:iri:x`); a content entry refused at
   load names the entry and why (`its entry "x" is not a name under "p"`, `its entries "a" and

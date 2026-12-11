@@ -1441,6 +1441,7 @@ dependencies = [
  "async-trait",
  "blake3",
  "cid",
+ "ed25519-dalek",
  "futures",
  "futures-util",
  "hex",
