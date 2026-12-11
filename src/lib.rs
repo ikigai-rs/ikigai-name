@@ -67,6 +67,7 @@ pub mod history;
 pub mod iri;
 mod names;
 pub mod registry;
+pub mod repoint;
 pub mod resolution;
 pub mod rules;
 pub mod stat;
@@ -295,6 +296,7 @@ pub fn space() -> ikigai_core::EndpointSpace {
         .bind(Exact::new(DELEGATE_IRI), delegate())
         .bind(Exact::new("urn:name:claim"), claim())
         .bind(Exact::new("urn:name:admin"), admin())
+        .bind(Exact::new(repoint::REPOINT_IRI), repoint::repoint())
         .bind(Exact::new("urn:name:docs"), docs())
         .bind(Exact::new(docs::STYLE_IRI), style())
         .bind(

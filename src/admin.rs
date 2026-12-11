@@ -386,6 +386,10 @@ fn claim_error(prefix: &str, error: ClaimError) -> Error {
             name: "repository".into(),
             detail: format!("the namespace {prefix:?}: {bad}"),
         },
+        bad @ ClaimError::BadDelegation(_) => Error::InvalidArgument {
+            name: "recovery".into(),
+            detail: format!("the namespace {prefix:?}: {bad}"),
+        },
         bad @ ClaimError::BadUpstream(_) => Error::InvalidArgument {
             name: "upstream".into(),
             detail: format!("the namespace {prefix:?}: {bad}"),
@@ -428,6 +432,8 @@ pub fn claim() -> AsyncFnEndpoint {
                     strategy,
                     repository,
                     public: true,
+                    recovery: None,
+                    head: None,
                 })
                 .map_err(|e| claim_error(&prefix, e))?;
             store(inv, &registry, token).await?;
@@ -520,6 +526,8 @@ pub fn admin() -> AsyncFnEndpoint {
                         reason: reason.clone(),
                     };
                     entry.repository = None;
+                    entry.recovery = None;
+                    entry.head = None;
                     format!("retired {prefix}\t{reason}\n")
                 }
                 _ => {
