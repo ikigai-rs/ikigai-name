@@ -35,45 +35,30 @@ ambiguity rather than choosing arbitrarily. The response identifies the selected
 pinned name and revision so a reader can retain what it saw. Existing names and
 strategies without this opt-in keep their present behavior.
 
-A **pinned name** identifies that name and one immutable version. Reserve a
-separate resolver face rather than adding a suffix to arbitrary existing paths:
-
-```text
-urn:name:version:<base64url-name>:sha256:<64 lowercase hex digits>
-```
-
-`base64url-name` is the unpadded base64url encoding of the UTF-8 bytes of the
-canonical full following name. The digest is SHA-256 of the exact published
-version bytes. For example, the canonical name `files/readme` is encoded as
-`ZmlsZXMvcmVhZG1l`; an illustrative pinned name uses that component followed by
-`:sha256:` and the 64 hex digits of the published bytes' digest. Parsing must
-reject noncanonical encodings, invalid UTF-8, noncanonical names, malformed
-hashes and unsupported algorithms; it must not silently reinterpret them.
-This reserved face must be registered before deployment and checked against
-existing `urn:name:*` bindings and HTTP routing. The encoding avoids ambiguity
-between path separators, IRI colons and digest delimiters. It is a proposed
-wire format, subject to interoperability review before implementation.
-
-The canonical following name and tenant scope are part of the binding, even
-when two names have the same bytes. The tenant comes from the authenticated
-request context, as with existing names; a portable citation must also identify
-the resolver or tenant authority when the same name can exist in multiple
-tenants. The digest alone neither proves the version belongs to that name nor
-authorizes its publisher. A version store must retain an authenticated,
-append-only name-to-digest publication record scoped to the tenant, with the
-publisher authority and a defined key rotation and transfer policy. Readers
-must validate that binding under their trust policy as well as the bytes.
+A **pinned name** identifies that name and one immutable version. For
+`files/readme`, the reserved face is
+`urn:name:version:digest:sha256:{hex}:name:files/readme`, with `{hex}`
+replaced by the 64 lowercase hexadecimal digits of the version digest.
+The binding includes the tenant, canonical name, algorithm and digest.
+Two names with identical bytes still have distinct bindings. A digest
+does not establish who published those bytes or under which name.
 
 ## Publication and resolution
 
 1. Freeze the exact source representation bytes and media type, compute their
-   SHA-256, retain the bytes and publish the authenticated binding. The initial
-   profile hashes bytes as stored, without Unicode, RDF or JSON canonicalization.
-   Changing serialization produces a different version. Record the representation
-   format and any dependencies needed to interpret it. Do not claim that one
+   SHA-256, retain the bytes and publish the authenticated binding as an
+   append-only record. Changing serialization produces a different version.
+   Freeze the media type and any dependencies needed to interpret the bytes
+   in that record. Reject conflicting metadata for an already published pin. Do not claim that one
    digest identifies every negotiated representation or a whole abstract RDF graph.
 2. Make the version retrievable and verify a read before atomically moving the
-   following name's current pointer. Keep the previous pointer on failure.
+   following name's current pointer. The following answer depends on the
+   owner's pointer Source, whose read hangs from the thread named after that
+   pointer. Publishing a new current version writes the pointer through its
+   Sink, which cuts the thread named after its target, as in
+   [the Git refresh](../../src/git.rs). Dependent answers recompute on their
+   next read. A failed publication or no-op keeps the pointer and does not
+   cut its thread.
    Retain published versions and their bindings according to an explicit custody
    policy, with independent copies and recovery checks. A hash does not make
    bytes available.
@@ -83,8 +68,7 @@ must validate that binding under their trust policy as well as the bytes.
    only that version. It verifies the bytes before delivery; a mismatch is an
    integrity failure, never a redirect or fallback to current content. The
    resolution record and document face must agree on the pinned identity. A
-   content CID may be a retrieval locator, but is not automatically this digest:
-   a UnixFS root can hash a DAG rather than the delivered file bytes.
+   CID, if recorded, is a retrieval locator only.
 4. An unknown binding is a miss; an authorized known binding whose bytes are
    unavailable is an availability failure; a mismatch is an integrity failure;
    an unsupported hash or representation is an explicit unsupported response.
@@ -104,13 +88,107 @@ a current pointer cannot prove a past answer. Define conflicts between `as-of`
 and a pinned request as an explicit error in the implementation, rather than
 quietly selecting either.
 
-A cache may retain verified immutable bytes keyed by tenant, canonical name,
-algorithm and digest, subject to authorization and deletion policy. The
-following pointer needs revision-aware invalidation or a bounded freshness
-policy; an old cached pointer must not be represented as certainly latest.
-Private bindings and bytes must not leak through shared caches or public
-content-addressed storage. Delegated resolvers need an authenticated binding and
-verified bytes under the same contract; a redirect alone is not proof.
+A successful pinned answer is cacheable and never changes to another
+version. It does not depend on the following pointer's thread. Cache verified
+bytes by tenant, canonical name, algorithm and digest, but recheck access
+and withdrawal state before serving them. An earlier unknown or unavailable
+answer is not immutable. At the HTTP face, serve successful following and
+pinned representations with `Cache-Control: no-cache` and a
+representation-specific `ETag`, never `immutable`. Revalidate before reuse,
+including authorization, and send a not-modified response only when the
+authorized representation still matches. Add `private` for responses that
+may be cached only by the requesting client. Private bindings and bytes
+must not leak through shared caches or public content-addressed storage.
+A redirect from a delegated resolver is not an authenticated binding.
+
+## Decisions
+
+### Name shape
+
+Use `urn:name:version:digest:sha256:{hex}:name:{+name}`. The singular type
+comes first, followed by named `digest` and `name` partitions. Use reserved
+expansion for the final canonical name, as the
+[HTTP resolution route](../../src/bin/server.rs) does for
+`urn:name:resolution:iri:{+iri}`. Parse the fixed prefix and digest first,
+then take the entire tail after `name:` as the name. Colons and slashes in
+that tail are name data. Compared with a suffix on existing names, a
+separate face leaves existing names alone. Compared with base64url, a
+terminal tail preserves the readable name without needing another encoding
+layer to protect subsequent delimiters. Reject noncanonical names,
+malformed hashes and unsupported algorithms. Before implementation, test
+round trips across the kernel and HTTP adapters, including percent escapes,
+reserved URI characters and nested paths.
+
+### Version custody
+
+Use an opt-in version store for explicit publications rather than deriving
+pins at read time from Git or the past registry. For a Git-backed namespace,
+publish a pin from the accepted stored bytes, or explicitly import and
+validate selected historical bytes before publishing them. Pinned resolution
+uses the new store's binding and retained bytes, not the live Git history.
+The existing [Git history lookup](../../src/git.rs) uses a branch and time
+and can return committed bytes that were never accepted for serving.
+The past registry tells which binding the resolver observed at a date, but
+does not prove an explicit version publication or guarantee continued byte
+custody. Either history can supply candidates for import. Neither replaces
+an authenticated publication and a retention policy that survives history
+rewrites or upstream loss.
+
+A Git blob object ID hashes Git's object header (`blob {length}` followed
+by a NUL byte) plus the blob bytes. It is not the raw-byte SHA-256 used
+here, even in a Git repository that uses SHA-256. Record the Git object
+ID as provenance if useful, and compute the version digest independently.
+
+### Digest and representation
+
+Use SHA-256 of the exact stored bytes. A Git object ID or a content CID is
+not an interchangeable digest. Use a CID as a locator only, since a UnixFS
+root can identify a DAG rather than the delivered file bytes. A canonical
+representation could unify different serializations but would need agreed
+rules per format and a separately specified digest profile. The initial
+profile does no Unicode, RDF or JSON canonicalization, so a verifier can
+hash the bytes it actually gets.
+
+### Signing authority
+
+Use the namespace holder or a signer the holder has explicitly authorized,
+not the resolver operator merely because it serves the record. A bare
+digest proves byte equality, and a resolver signature alone proves what the
+resolver attested, not what the holder published. Sign the tenant-scoped
+canonical name-to-digest binding under the holder's authority, and verify
+it as well as the bytes. The signed binding and its key rotation should
+share one record format and one authority model with the planned
+holder-signed delegation records with recovery keys. Leave the format,
+succession, rotation and recovery rules to that separate design.
+
+### Citation authority
+
+Keep the version name independent of deployment and pair it with an
+explicit resolver or tenant authority in a portable citation. A bare
+pinned name is ambiguous across tenants, while embedding one server's
+address in the version identifier would bind the name to a deployment.
+For HTTP, cite the authoritative HTTPS resolver origin, including the
+tenant hostname where applicable, alongside the pinned name. Use that
+origin to select the resolver, not as a substitute for validating the
+binding. The request context determines the tenant, not a query argument.
+
+### Current selection
+
+Use the owner's explicit pointer, not a timestamp, branch tip or whatever
+a replica saw arrive last. That preserves the owner's publication intent
+when imports, concurrent writes or clock differences disagree. If there
+is no unambiguous authoritative pointer, refuse the following answer
+rather than guessing. A pinned name still selects its own binding.
+
+## Deferrals
+
+- Revisit the initial byte profile when a consumer needs one pinned name
+  to verify across serializations. Specify and test a distinct canonical
+  profile without reinterpreting existing byte-based pins.
+- Add derived faces when a consumer needs, for example, a rendered HTML
+  view alongside the pinned source. Specify how the view identifies its
+  source and how its own bytes can be checked if needed. The source digest
+  does not verify the derived bytes.
 
 ## Citation
 
