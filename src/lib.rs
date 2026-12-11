@@ -50,11 +50,14 @@
 //! With the `git` build, opt-in host-run redirect target checks are in `target_health`.
 //! Opt-in verified delivery of a content name's bytes from a trustless gateway is in
 //! [`delivery`].
+//! A delegation log the namespace holder signs with their own recovery key, checkable with
+//! this service stopped, is in [`delegation`].
 
 #![deny(missing_docs)]
 
 pub mod admin;
 pub mod content;
+pub mod delegation;
 pub mod delivery;
 pub mod docs;
 pub mod document;

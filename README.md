@@ -1266,8 +1266,11 @@ HTTPS, validated it and served it and its page, and `forge_reader`'s file URLs a
 GitLab and Codeberg. Not run: a real webhook delivery, a private repository on a real forge, or
 GitLab or Codeberg through the binary.
 
-**Not built**, and a permanence promise is weaker without them: signed redirect
-provenance and succession, and peer mirroring.
+**Partly built**: succession. A holder can sign a delegation log with their own recovery
+key, and `ikigai_name::delegation` checks it with no service running. The registry does not
+record the pin yet, and nothing serves a stored head; see
+[the design](docs/design/holder-delegation.md). **Not built**, and a permanence promise is
+weaker without them: signed redirect provenance and peer mirroring.
 
 ## Accessibility
 

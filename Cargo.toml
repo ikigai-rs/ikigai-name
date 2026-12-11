@@ -48,6 +48,9 @@ cid = "0.11"
 # `cid` and `multihash` already depend on (the version the lock holds, so no new crate),
 # rather than a private copy. Its 0.x caret is also a ceiling, <0.9.0.
 unsigned-varint = "0.8.0"
+# A holder's delegation, signed by a recovery key only they hold (docs/design/holder-delegation.md).
+# Verification only in the library, so no randomness source; the version the lock already holds.
+ed25519-dalek = { version = "2.2", default-features = false, features = ["std", "zeroize"] }
 
 # Server-only transports and stores.
 # SPARQL retains the typed missing-query refusal tested by conformance.
