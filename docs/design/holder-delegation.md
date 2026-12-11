@@ -153,11 +153,25 @@ Accepted on 2026-12-11:
 - **C. This pull request merges as part 1.** The wiring (the registry pin field, the stored-head
   strategy, the Sink, and log fetch) is filed as a follow-up item.
 
+## Built in part 2 (ledger #4946)
+
+- `recovery` on a registry claim: the pin, validated at load. Only a `redirect` namespace may
+  hold one, and one that does is refused at load if its status, or a rule's, is 301 or 308.
+- `head` on the claim: the newest verified head (`seq`, `digest`, `resolver`, `recovery`),
+  stored in the registry entry itself. It is written through the same compare-and-swap Sink as
+  every registry edit, so the write cuts the dependency every cached answer was read from. While
+  a head is stored its resolver answers in place of `target` and every rule. Retiring a namespace
+  clears both fields.
+- `urn:name:repoint`: takes `namespace` and a `log`, or `from` an IRI the caller may read. It
+  declares no capability. A refusal names the cause: a bad signature or link (denied), a fork or
+  an older log (conflict), a log over 256 records or 128 KiB (invalid argument), or more than 6
+  attempts a minute for the namespace (retry after). Refused attempts count toward the rate.
+  Where a host gates the registry store, it binds this endpoint a grant for that write
+  (`Kernel::with_grants`) and the write goes under it.
+
 ## Not built
 
-- A `recovery` field on a registry claim (the pin), validated at load.
-- A strategy that answers from a stored head, and the loader's refusal of `301`/`308` for it.
-- A Sink that takes a log, runs `repoint` against the stored head and stores the result.
-  It is gated by the signature alone, with no capability, since the holder may have none.
-- Fetching a log from where the holder published it.
 - A second, higher-ranked recovery key and a time window for undoing a change.
+- The answer does not yet carry the head's `seq` and digest.
+- A private namespace cannot be re-pointed by log: it is answered as unclaimed.
+- The standalone server binds the Sink but wires no grant, so a store it gates refuses the write.

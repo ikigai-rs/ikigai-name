@@ -1266,9 +1266,11 @@ HTTPS, validated it and served it and its page, and `forge_reader`'s file URLs a
 GitLab and Codeberg. Not run: a real webhook delivery, a private repository on a real forge, or
 GitLab or Codeberg through the binary.
 
-**Partly built**: succession. A holder can sign a delegation log with their own recovery
-key, and `ikigai_name::delegation` checks it with no service running. The registry does not
-record the pin yet, and nothing serves a stored head; see
+**Built**: succession. A redirect namespace may pin the holder's recovery key (`recovery`).
+The holder signs a delegation log, and `urn:name:repoint` takes it with no capability, since the
+signature is the gate, bounded in size and rate. The newest verified head is stored on the
+namespace and answers in place of its `target`; a pinned namespace cannot answer 301 or 308.
+`ikigai_name::delegation` still checks a log with no service running. See
 [the design](docs/design/holder-delegation.md). **Not built**, and a permanence promise is
 weaker without them: signed redirect provenance and peer mirroring.
 

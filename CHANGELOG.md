@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- Holder-signed delegation, part 2 (ledger #4946): a redirect namespace may carry `recovery`,
+  the pinned key, validated at load, and a stored `head`. A pinned namespace is refused at load
+  if it answers 301 or 308. New Sink `urn:name:repoint` takes a log (`log`, or `from` an IRI the
+  caller may read), runs `delegation::repoint` against the stored head and stores the result.
+  It declares and enforces no capability; the signature is the gate. A log holds at most 256
+  records and 128 KiB, and a namespace takes 6 attempts a minute. A registry with neither field
+  loads unchanged and is written back without them, so nothing persisted changes until a holder
+  opts in.
+
 ## 0.10.0
 
 - Moved to ikigai-core 0.5.7 (ledger #4675), which enables clean cache reuse by default.
