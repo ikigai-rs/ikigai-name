@@ -89,9 +89,12 @@ and a pinned request as an explicit error in the implementation, rather than
 quietly selecting either.
 
 A successful pinned answer is cacheable and never changes to another
-version. It does not depend on the following pointer's thread. Cache verified
-bytes by tenant, canonical name, algorithm and digest, but recheck access
-and withdrawal state before serving them. An earlier unknown or unavailable
+version. It does not depend on the following pointer's thread. The pinned
+answer depends on the binding's retirement or withdrawal state. Retiring or
+withdrawing the binding cuts that dependency so cached copies stop being
+served. Cache verified bytes by tenant, canonical name, algorithm and digest.
+The kernel keys cached answers on the capability fingerprint, so serving a
+cached kernel answer needs no access recheck. An earlier unknown or unavailable
 answer is not immutable. At the HTTP face, serve successful following and
 pinned representations with `Cache-Control: no-cache` and a
 representation-specific `ETag`, never `immutable`. Revalidate before reuse,
@@ -102,6 +105,8 @@ must not leak through shared caches or public content-addressed storage.
 A redirect from a delegated resolver is not an authenticated binding.
 
 ## Decisions
+
+Brian accepted all six decisions below on 2026-12-11.
 
 ### Name shape
 
@@ -202,7 +207,7 @@ accuracy, authorship, permission or continuing availability.
 
 ## Work before implementation
 
-- Agree the wire syntax, authority and tenant portability, version-store and
+- Agree on the wire syntax, authority and tenant portability, version-store and
   signed-binding formats, key succession, retention and deletion policy.
 - Exercise publication and pointer changes, two tenants and private claims,
   malformed names, a missing version, wrong bytes, unavailable storage,
