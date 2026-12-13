@@ -159,9 +159,14 @@ const SEEN_PERIODS: &str = r#"{"periods":["2026-01"]}"#;
 const REGISTRY_JSON: &str = r#"{"namespaces":[
   {"prefix":"resmud","owner":"urn:cap:name:admin:resmud","strategy":"hosted","source":"urn:conformance:vocab"},
   {"prefix":"acme","owner":"urn:cap:name:admin:acme","strategy":"redirect","target":"https://acme.example/ns"},
+  {"prefix":"pinned","owner":"urn:cap:name:admin:pinned","strategy":"redirect","target":"https://pinned.example/",
+   "recovery":"ed25519:ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c"},
   {"prefix":"gitns","owner":"urn:cap:name:admin:gitns","strategy":"mirror","origin":"urn:name:git:gitns",
    "repository":{"url":"https://forge.example/acme/vocab","branch":"main","path":"core.ttl","shape":"urn:file:shapes.ttl"}}
 ]}"#;
+
+/// A log for `pinned`, signed by the key `[7; 32]` that REGISTRY_JSON pins.
+const PINNED_LOG: &str = r#"[{"namespace":"pinned","seq":0,"resolver":"https://held.example/","recovery":"ed25519:ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c","sig":"89c4a0d3f2a7b4bb1d45d335ea0ad5f23e04eefee29f730bc89c88566f52b0ce62d8f0a36b7179c07286048e9ce41b0095ae476a4eb8bf5b1016e10e4bcd250a"}]"#;
 
 /// The hosted document. Skolem subjects under the tenant's namespace, well-known
 /// predicates and classes only — a blank node here would be the TENANT's
@@ -758,6 +763,13 @@ fn suite() -> Suite {
                 .arg("origin", "https://acme.example/ns"),
         )
         .fixture(Fixture::new(ADMIN, Verb::Delete).arg("prefix", "acme"))
+        // The holder's own signed log, for the namespace that pins their key: the Sink
+        // takes no capability, so the signature is all this fixture carries.
+        .fixture(
+            Fixture::new("repoint", Verb::Sink)
+                .arg("namespace", "pinned")
+                .arg("log", PINNED_LOG),
+        )
         // conformance 0.6.0's CACHEABLE: the vocabulary fixture caches under its
         // own name with no Sink, so nothing THROUGH the kernel can cut it. It
         // stands in for a watched file, whose freshness comes from the watcher's
@@ -768,6 +780,15 @@ fn suite() -> Suite {
             Check::Cacheable,
             "fixture standing in for a watched file: the test issues the watcher's cut \
              (`kernel.cut(VOCAB_IRI)`), which the walk cannot observe",
+        )
+        // Deliberately open (ledger #4946, decision B): the holder's Ed25519 signature
+        // over the log is the whole gate, since the holder may hold no grant at all. It
+        // is bounded in log size and rate instead.
+        .opt_out_check(
+            "repoint",
+            Check::Authority,
+            "gated by the holder's signature alone, with no capability, by design; bounded \
+             by log length and size and a per-namespace rate limit",
         )
         .opt_out(
             "registry-source",
@@ -795,8 +816,8 @@ fn declared(suite: Suite) -> Suite {
 /// held to a weaker standard.
 fn assert_shape(report: &Report) {
     assert_eq!(
-        report.endpoints, 30,
-        "twenty-one module endpoints, nine fixtures: {report}"
+        report.endpoints, 31,
+        "twenty-two module endpoints, nine fixtures: {report}"
     );
     // registry, resolve, docs, style, document, doc, health, active/rule/miss counts, report, git-source,
     // git-status: one Source each; claim, flush and git-refresh: one Sink each; admin: Sink +
@@ -804,7 +825,7 @@ fn assert_shape(report: &Report) {
     // and validator a repository reads through: one each.
     // resolution, resolution-iri and delegate, and the client delegation reads through:
     // one Source each.
-    assert_eq!(report.actions, 34, "{report}");
+    assert_eq!(report.actions, 35, "{report}");
     assert_eq!(
         report.checks.skipped().count(),
         0,
@@ -928,7 +949,22 @@ fn conforms() {
     // never fired" stops holding the moment rule 6 is applied to a Delete.
     // ENFORCED reached none of them (refused at the kernel's floor).
     let writes = w.writes();
-    assert_eq!(writes.len(), 3, "three writes: {writes:#?}");
+    assert_eq!(writes.len(), 4, "four writes: {writes:#?}");
+    // `repoint` fired once too, under no authority beyond the holder's signature in its
+    // fixture: the head it stored answers for `pinned` from then on.
+    let last = writes.last().cloned().expect("writes");
+    let at = writes
+        .iter()
+        .position(|w| w.contains("\"head\""))
+        .expect("the re-point landed");
+    let head = Registry::from_json(writes[at].as_bytes())
+        .expect("valid registry")
+        .lookup("pinned")
+        .and_then(|ns| ns.head.clone())
+        .expect("a stored head");
+    assert_eq!(head.resolver, "https://held.example/");
+    let mut writes = writes;
+    writes.remove(at);
     let after_claim = Registry::from_json(writes[0].as_bytes()).expect("valid registry");
     assert_eq!(
         after_claim.lookup("example").map(|ns| &ns.strategy),
@@ -955,7 +991,11 @@ fn conforms() {
         }),
         "the retirement landed, with the default reason"
     );
-    assert_eq!(w.stored(), after_delete, "the store holds the last write");
+    assert_eq!(
+        w.stored(),
+        Registry::from_json(last.as_bytes()).unwrap(),
+        "the store holds the last write"
+    );
     assert_eq!(
         w.stored().lookup("resmud").map(|ns| &ns.strategy),
         Some(&Strategy::Hosted {
@@ -1210,7 +1250,7 @@ fn a_claim_overlapping_a_prefix_is_refused_typed() {
         assert!(denial.scopes().is_empty());
     }
     assert!(w.writes().is_empty(), "a refused claim writes nothing");
-    assert_eq!(w.stored().namespaces.len(), 3);
+    assert_eq!(w.stored().namespaces.len(), 4);
 
     // Claiming a parent of a held prefix would swallow it: refused the same way.
     let mut deeper = w.stored();
@@ -1222,6 +1262,8 @@ fn a_claim_overlapping_a_prefix_is_refused_typed() {
         },
         repository: None,
         public: true,
+        recovery: None,
+        head: None,
     });
     *w.registry.write().unwrap() = serde_json::to_string(&deeper).unwrap();
     w.kernel.cut(REGISTRY_IRI);
@@ -1979,8 +2021,8 @@ fn conforms_over_the_real_engine() {
     assert!(report.is_clean(), "{report}");
     assert_nothing_unprobed(&report);
     assert_eq!(
-        report.endpoints, 33,
-        "twenty-one, eight fixtures, four forms: {report}"
+        report.endpoints, 34,
+        "twenty-two, eight fixtures, four forms: {report}"
     );
 
     // The page is real: every term the vocabulary defines, none it does not.

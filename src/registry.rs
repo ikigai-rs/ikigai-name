@@ -164,6 +164,15 @@ pub struct Namespace {
     /// as a name nobody claims does, so it cannot be found by asking.
     #[serde(default = "public_by_default", skip_serializing_if = "is_public")]
     pub public: bool,
+    /// The holder's recovery key, pinned (`ed25519:` and 64 hex digits): the key that signs
+    /// the first record of this namespace's delegation log. Only a `redirect` namespace may
+    /// hold one, and never with a permanent status. See [`delegation`](crate::delegation).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<String>,
+    /// The newest verified head of the holder's delegation log. When present, its resolver
+    /// answers for the namespace in place of `target` and every rule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<crate::delegation::StoredHead>,
 }
 
 fn public_by_default() -> bool {
@@ -201,6 +210,15 @@ impl Namespace {
         let below = wanted
             .get(name_segments(&self.prefix).1.len()..)
             .unwrap_or(&[]);
+        if let Some(head) = &self.head {
+            // The holder's resolver keeps the path below the prefix, joined the way a
+            // rule joins a capture.
+            return Some(Redirection {
+                target: crate::rules::append_path(&head.resolver, below),
+                status: *status,
+                rule: None,
+            });
+        }
         let answered = rules.iter().find_map(|rule| {
             rule.rewrite(below).map(|target| Redirection {
                 target,
@@ -302,6 +320,8 @@ pub enum ClaimError {
     BadUpstream(String),
     /// A `content` entry the registry cannot hold. Carries the clause saying why.
     BadContent(String),
+    /// A recovery pin or stored head the registry cannot hold. Carries the clause saying why.
+    BadDelegation(String),
 }
 
 impl std::fmt::Display for ClaimError {
@@ -335,6 +355,7 @@ impl std::fmt::Display for ClaimError {
                 "its upstream {upstream:?} is not an https: or http: address with a host"
             ),
             ClaimError::BadContent(reason) => f.write_str(reason),
+            ClaimError::BadDelegation(reason) => f.write_str(reason),
         }
     }
 }
@@ -418,6 +439,7 @@ impl Namespace {
     /// together with the strategy that serves it.
     pub fn check(&self) -> Result<(), ClaimError> {
         self.strategy.check()?;
+        self.check_delegation()?;
         if let Strategy::Content { entries } = &self.strategy {
             entries
                 .check(&self.prefix)
@@ -443,6 +465,40 @@ impl Namespace {
                 "belongs to a hosted or mirror namespace, and this is neither".into(),
             )),
         }
+    }
+}
+
+impl Namespace {
+    /// Whether a registry may hold this entry's recovery pin and stored head.
+    ///
+    /// A delegated answer is a redirect a browser may keep. A permanent one (301, 308) has
+    /// no expiry and no later log can reach it, so it is refused, whether the namespace or
+    /// one of its rules asks for it.
+    fn check_delegation(&self) -> Result<(), ClaimError> {
+        let bad = |why: String| Err(ClaimError::BadDelegation(why));
+        let Some(pin) = &self.recovery else {
+            return match self.head {
+                Some(_) => bad("it stores a delegation head but pins no recovery key".into()),
+                None => Ok(()),
+            };
+        };
+        if let Err(e) = crate::delegation::RecoveryKey::parse(pin) {
+            return bad(format!("its recovery key is not usable: {e}"));
+        }
+        let Strategy::Redirect { status, rules, .. } = &self.strategy else {
+            return bad(format!(
+                "it pins a recovery key, which only a redirect namespace may, and this is {}",
+                self.strategy.name()
+            ));
+        };
+        let permanent = |s: RedirectStatus| matches!(s.code(), 301 | 308);
+        if permanent(*status) || rules.iter().any(|r| r.status.is_some_and(permanent)) {
+            return bad("it pins a recovery key, so it cannot answer 301 or 308: a browser keeps a permanent redirect and no later log can reach it; use 302 or 307".into());
+        }
+        if let Some(head) = &self.head {
+            head.check().map_err(ClaimError::BadDelegation)?;
+        }
+        Ok(())
     }
 }
 
@@ -648,6 +704,8 @@ mod tests {
             },
             repository: None,
             public: true,
+            recovery: None,
+            head: None,
         }
     }
 
@@ -787,6 +845,8 @@ mod tests {
                 },
                 repository: None,
                 public: true,
+                recovery: None,
+                head: None,
             }],
             ..Registry::default()
         };
@@ -819,6 +879,8 @@ mod tests {
                     },
                     repository: None,
                     public: true,
+                    recovery: None,
+                    head: None,
                 },
             ],
             ..Registry::default()
@@ -1139,6 +1201,8 @@ mod tests {
                 },
                 repository: None,
                 public: true,
+                recovery: None,
+                head: None,
             })
             .expect_err("a capture in the host");
         assert!(
@@ -1170,6 +1234,8 @@ mod tests {
             },
             repository: None,
             public: true,
+            recovery: None,
+            head: None,
         }
     }
 

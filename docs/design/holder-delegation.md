@@ -153,11 +153,41 @@ Accepted on 2026-12-11:
 - **C. This pull request merges as part 1.** The wiring (the registry pin field, the stored-head
   strategy, the Sink, and log fetch) is filed as a follow-up item.
 
+## Built in part 2 (ledger #4946)
+
+- `recovery` on a registry claim: the pin, validated at load. Only a `redirect` namespace may
+  hold one, and one that does is refused at load if its status, or a rule's, is 301 or 308.
+- `head` on the claim: the newest verified head (`seq`, `digest`, `resolver`, `recovery`),
+  stored in the registry entry itself. It is written through the same compare-and-swap Sink as
+  every registry edit, so the write cuts the dependency every cached answer was read from. While
+  a head is stored its resolver answers in place of `target` and every rule. Retiring a namespace
+  clears both fields.
+- A delegated name **keeps its path**. A name below the prefix answers the resolver plus the
+  part of the name below the prefix, joined and percent-encoded the way a `target` rule joins
+  a capture (`acme/deep/term` answers `https://new.example/deep/term`; the prefix itself answers
+  the resolver as written). A resolver with a path of its own is extended, not replaced. A
+  resolver with a query or fragment is answered as written, since nothing can be appended to it.
+- The answer carries the head's `seq` and digest (`head:<seq>:<digest>` on the resolve line,
+  `name:headSeq` and `name:headDigest` in the Turtle record), so a cache key or `ETag` changes
+  with the head, even when a new record names the same resolver.
+- `urn:name:repoint`: takes `namespace` and a `log`, or `from` an IRI the caller may read. It
+  declares no capability. A refusal names the cause: a bad signature or link (denied), a fork or
+  an older log (conflict), a log over 256 records or 128 KiB (invalid argument), or too many
+  attempts (retry after). Where a host gates the registry store, it binds this endpoint a grant
+  for that write (`Kernel::with_grants`) and the write goes under it.
+- **The rate limit has two parts.** Each caller (the principal its capability carries; callers
+  that carry none share one "anonymous" bucket) takes 6 attempts a minute for a namespace,
+  refused attempts included, so junk logs lock out only the sender. Each namespace also takes at
+  most 30 stored changes an hour, and only a log whose signature verified and that moved the
+  head counts against that ceiling, so a stranger's refused writes cannot use it up. The
+  standalone server mints no principal per peer, so there every caller is "anonymous" and shares
+  the 6 a minute; a host that authenticates its callers gets the per-caller form.
+- **Downgrade.** A binary from before this change drops `recovery` and `head` the next time it
+  writes the registry, so the namespace answers from its `target` again and the pin is gone.
+  Keep a copy of the registry before downgrading.
+
 ## Not built
 
-- A `recovery` field on a registry claim (the pin), validated at load.
-- A strategy that answers from a stored head, and the loader's refusal of `301`/`308` for it.
-- A Sink that takes a log, runs `repoint` against the stored head and stores the result.
-  It is gated by the signature alone, with no capability, since the holder may have none.
-- Fetching a log from where the holder published it.
 - A second, higher-ranked recovery key and a time window for undoing a change.
+- A private namespace cannot be re-pointed by log: it is answered as unclaimed.
+- The standalone server binds the Sink but wires no grant, so a store it gates refuses the write.

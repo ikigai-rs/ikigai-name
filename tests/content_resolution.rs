@@ -199,6 +199,8 @@ fn a_claim_checks_its_entries() {
             strategy: Strategy::Content { entries },
             repository: None,
             public: true,
+            recovery: None,
+            head: None,
         })
         .expect_err("refused");
     assert!(matches!(refusal, ClaimError::BadContent(_)), "{refusal}");

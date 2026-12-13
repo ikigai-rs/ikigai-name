@@ -281,6 +281,27 @@ impl Rule {
     }
 }
 
+/// `base` with the segments of `below` added, each encoded as a rule's capture is.
+///
+/// This is a rule `{rest*}` to `{base}{rest}`, so the joining and the percent-encoding are
+/// the ones a `target` rule uses. No segments, or a segment encoding cannot defuse (`.`,
+/// `..`), or a base with a query or fragment, answers `base` as it is.
+pub(crate) fn append_path(base: &str, below: &[&str]) -> String {
+    if below.is_empty() || base.contains(['?', '#']) {
+        return base.to_owned();
+    }
+    let mut head = base.replace('{', "%7B").replace('}', "%7D");
+    if !head.ends_with('/') {
+        head.push('/');
+    }
+    let rule = Rule {
+        pattern: "{rest*}".to_owned(),
+        target: format!("{head}{{rest}}"),
+        status: None,
+    };
+    rule.rewrite(below).unwrap_or_else(|| base.to_owned())
+}
+
 /// The encoded captures of `path` under a match, or `None` if it does not match.
 fn capture(pieces: &[Piece<'_>], path: &[&str]) -> Option<Bindings> {
     let mut bindings = Bindings::new();

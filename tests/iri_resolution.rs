@@ -122,6 +122,8 @@ fn hosted(prefix: &str) -> Namespace {
         },
         repository: None,
         public: true,
+        recovery: None,
+        head: None,
     }
 }
 

@@ -1,0 +1,34 @@
+{
+  "namespaces": [
+    {
+      "prefix": "acme",
+      "owner": "urn:cap:name:admin:acme",
+      "strategy": "redirect",
+      "target": "https://old.example/",
+      "status": 302,
+      "rules": [
+        {
+          "match": "docs/{rest*}",
+          "target": "https://docs.example/{rest}"
+        }
+      ]
+    },
+    {
+      "prefix": "resmud",
+      "owner": "urn:cap:name:admin:resmud",
+      "strategy": "hosted",
+      "source": "urn:file:resmud.ttl"
+    },
+    {
+      "prefix": "secret",
+      "owner": "urn:cap:name:admin:secret",
+      "strategy": "redirect",
+      "target": "https://secret.example/",
+      "status": 302,
+      "public": false
+    }
+  ],
+  "limits": {
+    "max_document_bytes": 8388608
+  }
+}

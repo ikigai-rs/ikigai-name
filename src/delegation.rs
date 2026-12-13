@@ -154,6 +154,68 @@ pub struct Head {
     pub recovery: RecoveryKey,
 }
 
+/// A [`Head`] as the registry stores it on a namespace: plain strings, checked at load.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredHead {
+    /// The head record's `seq`.
+    pub seq: u64,
+    /// The head record's digest (`sha256:` and 64 hex digits).
+    pub digest: String,
+    /// The `https://` resolver that answers for the namespace.
+    pub resolver: String,
+    /// The key that may sign the next record (`ed25519:` and 64 hex digits).
+    pub recovery: String,
+}
+
+impl StoredHead {
+    /// The stored form of a verified head.
+    pub fn of(head: &Head) -> Self {
+        StoredHead {
+            seq: head.seq,
+            digest: head.digest.clone(),
+            resolver: head.resolver.clone(),
+            recovery: head.recovery.to_string(),
+        }
+    }
+
+    /// Whether the registry may hold this: a malformed head would be trusted as verified.
+    pub fn check(&self) -> Result<(), String> {
+        let digest_ok = self.digest.strip_prefix("sha256:").is_some_and(|hex| {
+            hex.len() == 64
+                && hex
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        });
+        if !digest_ok {
+            return Err(format!(
+                "its stored head's digest {:?} is not sha256: and 64 hex digits",
+                self.digest
+            ));
+        }
+        if !is_https_url(&self.resolver) {
+            return Err(format!(
+                "its stored head's resolver {:?} is not an https:// address with a host",
+                self.resolver
+            ));
+        }
+        RecoveryKey::parse(&self.recovery)
+            .map_err(|e| format!("its stored head's recovery key: {e}"))?;
+        Ok(())
+    }
+
+    /// The head, for [`repoint`]. `namespace` is the claimed prefix.
+    pub fn to_head(&self, namespace: &str) -> Result<Head, String> {
+        self.check()?;
+        Ok(Head {
+            namespace: namespace.to_owned(),
+            seq: self.seq,
+            digest: self.digest.clone(),
+            resolver: self.resolver.clone(),
+            recovery: RecoveryKey::parse(&self.recovery)?,
+        })
+    }
+}
+
 /// Why a log, or one record in it, is refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DelegationError {
