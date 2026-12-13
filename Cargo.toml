@@ -68,7 +68,11 @@ ikigai-secret = { version = "0.6.0", optional = true }
 ikigai-shacl = { version = "0.8.1", default-features = false, optional = true }
 # 0.13 builds rustls on aws-lc-rs, which offers the hybrid X25519MLKEM768 key exchange; 0.12's
 # `rustls-tls` used ring, which has no ML-KEM (ledger #4712). `rustls` is 0.13's name for it.
-reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "stream"], optional = true }
+reqwest = { version = "0.13.0", default-features = false, features = ["rustls", "stream"], optional = true }
+# Not used directly: it states the floor for the client's rustls. From 0.23.48 rustls offers
+# X25519MLKEM768 first unconditionally; before that only with `prefer-post-quantum`, which
+# reqwest's `rustls` feature does not enable, so the client led with X25519 (ledger #4712).
+rustls = { version = "0.23.48", default-features = false, optional = true }
 futures-util = { version = "0.3", features = ["io"], optional = true }
 # `--history git` (ledger #4464): urn:repo:log and urn:repo:show, the only exec in the
 # server, and only in a build with the `history` feature.
@@ -86,7 +90,7 @@ server = ["dep:ikigai-web", "dep:ikigai-sparql", "dep:ikigai-fs", "dep:ikigai-ui
 history = ["server", "dep:ikigai-repo", "tokio/sync"]
 # Namespaces served from git repositories. Separate, because the plain server's claim is
 # that it links no secrets and no outbound network, and that claim is about its build.
-git = ["server", "dep:ikigai-http", "dep:ikigai-secret", "dep:ikigai-shacl", "dep:reqwest", "dep:futures-util", "tokio/sync"]
+git = ["server", "dep:ikigai-http", "dep:ikigai-secret", "dep:ikigai-shacl", "dep:reqwest", "dep:rustls", "dep:futures-util", "tokio/sync"]
 
 [[bin]]
 name = "ikigai-name-server"
@@ -160,5 +164,8 @@ hex = "0.4"
 sha1 = "0.11"
 # The hybrid-key-exchange test (tests/tls_kx.rs): a local TLS server and its certificate.
 rcgen = { version = "0.14.12", default-features = false, features = ["crypto", "aws_lc_rs", "pem"] }
-tokio-rustls = "0.26"
-rustls = "0.23"
+# Default features off on both: rustls's defaults include `prefer-post-quantum`, and cargo would
+# merge it into the client's rustls in a test build, so the test would pass whatever the client
+# itself prefers.
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
