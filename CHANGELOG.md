@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.10.1
+
+- Moved the `git` feature's outbound HTTPS client to reqwest 0.13 (ledger #4712),
+  with rustls 0.23.48 as its floor. reqwest 0.13's `rustls` feature replaces 0.12's
+  `rustls-tls` and builds on aws-lc-rs instead of ring; ring has no ML-KEM, so every handshake
+  was classical X25519 before. From rustls 0.23.48 the client offers X25519MLKEM768 first
+  (before that only with rustls's `prefer-post-quantum` feature, which reqwest does not turn
+  on), so a request to a server that offers the hybrid post-quantum key exchange now
+  negotiates it. `tests/tls_kx.rs` checks it against a local rustls server; it fails on
+  reqwest 0.12 and on rustls 0.23.46. ring is no longer in the build.
+  A patch release: reqwest and rustls appear in no public type, and the library alone does
+  not link them.
+  **Behavior change:** reqwest 0.13 verifies server certificates through the operating
+  system's trust store (rustls-platform-verifier), where 0.12 used the bundled Mozilla roots.
+  A host needs its CA certificates installed.
+  **Build cost:** the release binary with `git` grows from 21.6 MB to 23.1 MB (about 7
+  percent), and a cold release build is about 12 percent slower (26.7 s to 29.9 s on a
+  14-core machine). aws-lc-sys builds with a C compiler alone; no cmake.
+
 ## 0.10.0
 
 - Holder-signed delegation, part 2 (ledger #4946): a redirect namespace may carry `recovery`,
