@@ -974,11 +974,13 @@ fn trial(store: Arc<Store>) -> AsyncFnEndpoint {
                         .collect();
                     return page(inv, &View::new("trial").host(&host).arg(&asked.join("&"))).await;
                 }
-                inv.depends_on(history(&host));
+                // Not kept: it reads the tables and the counted names, which change unannounced.
                 let plan = store
                     .trial(&host, &from_pairs(pairs)?)?
                     .map_err(Error::from)?;
-                json_rep(&plan_json(&host, &plan))
+                let bytes = serde_json::to_vec_pretty(&plan_json(&host, &plan))
+                    .map_err(|e| Error::Endpoint(e.to_string()))?;
+                Ok(Representation::new(ReprType::new(JSON), bytes))
             })
         },
     )

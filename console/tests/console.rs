@@ -1584,3 +1584,63 @@ async fn a_trial_counts_the_names_people_already_asked_for_and_records_nothing()
         Resolved::Answers { answer, .. } if Some(answer.clone()) != ann.before && answer == ann.after
     ));
 }
+
+// ---- second round (ledger #5414) ----------------------------------------------------------
+
+#[tokio::test]
+async fn a_table_edited_by_hand_is_shown_by_the_door_and_a_trial_hears_new_counts() {
+    let dir = dir();
+    let (store, kernel, table) = tabled(&dir);
+    tokio::spawn(door::watch(
+        kernel.clone(),
+        store.clone(),
+        std::time::Duration::from_millis(20),
+    ));
+    // The watcher looks once before the edit.
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let me = owner(HOST);
+    let ann = domain(HOST, ":namespace:prefix:id:name:ann");
+    let first = ask(&kernel, &me, Verb::Source, &ann, &[]).await.unwrap();
+    assert!(first.to_string().contains("example.org/ann\""), "{first}");
+    std::fs::write(
+        &table,
+        json!({"rows": [{"name": "ann", "target": "https://example.org/by-hand"}]}).to_string(),
+    )
+    .unwrap();
+    let mut seen = String::new();
+    for _ in 0..100 {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        seen = ask(&kernel, &me, Verb::Source, &ann, &[])
+            .await
+            .unwrap()
+            .to_string();
+        if seen.contains("by-hand") {
+            break;
+        }
+    }
+    assert!(
+        seen.contains("by-hand"),
+        "the door still shows the old row: {seen}"
+    );
+    // A trial asked twice hears a name counted in between.
+    let trial = domain(HOST, ":trial");
+    let args = [("name", "id/ann"), ("target", "https://example.org/2")];
+    let before = ask(&kernel, &me, Verb::Source, &trial, &args)
+        .await
+        .unwrap();
+    assert!(
+        !before.to_string().contains("People have asked"),
+        "{before}"
+    );
+    let seen_dir = dir.0.join("domain").join(HOST).join("seen");
+    std::fs::create_dir_all(&seen_dir).unwrap();
+    std::fs::write(
+        seen_dir.join("id.2026-12.json"),
+        json!({"period": "2026-12", "names": ["id/ann"], "dropped": 0}).to_string(),
+    )
+    .unwrap();
+    let after = ask(&kernel, &me, Verb::Source, &trial, &args)
+        .await
+        .unwrap();
+    assert!(after.to_string().contains("People have asked"), "{after}");
+}

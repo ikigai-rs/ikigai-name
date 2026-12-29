@@ -1121,9 +1121,28 @@ impl Store {
         fs::canonicalize(&path).map_err(|e| io(&path, e))
     }
 
-    /// When a domain's registry was last written, for noticing an edit made by hand.
-    pub fn stamp(&self, host: &str) -> Option<SystemTime> {
-        fs::metadata(self.registry_path(host)).ok()?.modified().ok()
+    /// When a domain's registry and each of its tables were last written, and how long each is,
+    /// for noticing an edit made by hand to any of them.
+    pub fn stamp(&self, host: &str) -> Vec<(PathBuf, Option<(SystemTime, u64)>)> {
+        let look = |path: PathBuf| {
+            let at = fs::metadata(&path)
+                .ok()
+                .and_then(|m| Some((m.modified().ok()?, m.len())));
+            (path, at)
+        };
+        let registry = self.registry_path(host);
+        let dir = registry.parent().unwrap_or(Path::new(".")).to_path_buf();
+        let value: Value = fs::read(&registry)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        let mut all = vec![look(registry)];
+        for entry in value["namespaces"].as_array().into_iter().flatten() {
+            if let Some(file) = entry["table"].as_str().and_then(table_file) {
+                all.push(look(dir.join(file)));
+            }
+        }
+        all
     }
 
     fn recover(&self, host: &str) -> Result<(), Error> {
