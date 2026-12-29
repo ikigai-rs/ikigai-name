@@ -272,9 +272,7 @@ async fn refresh_site(
             &Capability::scoped(reading),
         )
         .await
-        .and_then(|repr| {
-            Registry::from_json(&repr.bytes).map_err(|e| Error::Endpoint(e.to_string()))
-        });
+        .and_then(|repr| Registry::cached(&repr.bytes).map_err(|e| Error::Endpoint(e.to_string())));
     let registry = match listed {
         Ok(registry) => registry,
         Err(e) => {
@@ -282,11 +280,11 @@ async fn refresh_site(
             return;
         }
     };
-    for namespace in registry.namespaces {
+    for namespace in &registry.namespaces {
         if namespace.repository.is_none() {
             continue;
         }
-        let prefix = namespace.prefix;
+        let prefix = namespace.prefix.clone();
         let target = format!("urn:name:git-refresh:{prefix}");
         let Ok(target) = Iri::parse(&target) else {
             continue;

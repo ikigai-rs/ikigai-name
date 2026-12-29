@@ -585,6 +585,14 @@ pub fn docs() -> AsyncFnEndpoint {
             let graph = match &found.strategy {
                 Strategy::Hosted { source, .. } => source.clone(),
                 Strategy::Mirror { origin } => origin.clone(),
+                // An exact namespace may name no target: it answers only the names its
+                // table and rules hold, each where its owner serves it.
+                Strategy::Redirect { target, .. } if target.is_empty() => {
+                    return Err(Error::Endpoint(format!(
+                        "name: {prefix:?} answers only the names its owner lists, each a \
+                         redirect to where its owner serves it — documentation lives there"
+                    )))
+                }
                 Strategy::Redirect { target, .. } => {
                     return Err(Error::Endpoint(format!(
                         "name: {prefix:?} is served by its owner at {target} — documentation \

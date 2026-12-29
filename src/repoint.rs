@@ -461,6 +461,37 @@ mod tests {
         serde_json::to_string(log).unwrap()
     }
 
+    /// A re-point writes the whole registry back: a namespace's table and
+    /// `names: exact` are written back as they were read (ledger #5412).
+    #[test]
+    fn a_re_point_keeps_the_table_and_names() {
+        let store = Store::with_pin();
+        {
+            let mut held = store.0.lock().unwrap();
+            *held = held.replace(
+                r#""target":"https://old.example/""#,
+                r#""target":"https://old.example/","table":"urn:test:names","names":"exact""#,
+            );
+        }
+        let k = kernel(&store);
+        call(
+            &k,
+            "urn:name:repoint",
+            &[
+                ("namespace", "acme"),
+                ("log", &json(&log(&["https://new.example/"]))),
+            ],
+        )
+        .expect("valid log");
+        let crate::registry::Strategy::Redirect { table, names, .. } =
+            &store.read().namespaces[0].strategy
+        else {
+            panic!("still a redirect");
+        };
+        assert_eq!(table.as_deref(), Some("urn:test:names"));
+        assert_eq!(*names, crate::registry::Names::Exact);
+    }
+
     #[test]
     fn no_grant_re_points_with_a_valid_log_and_not_with_an_invalid_one() {
         let store = Store::with_pin();

@@ -101,3 +101,56 @@ fn a_downgrade_drops_the_pin_and_the_head_and_nothing_refuses_to_load() {
         "https://old.example/"
     );
 }
+
+/// Shapes an older registry could hold by hand on a redirect, where older versions
+/// ignored `names` and `table` (ledger #5412). Each is listed in the CHANGELOG with the
+/// manual step.
+#[test]
+fn older_redirect_shapes_load_change_or_are_refused_as_the_changelog_says() {
+    let load = |text: &str| Registry::from_json(text.as_bytes());
+
+    // `null` is as if the key were left out: the namespace answers its target.
+    let registry = load(include_str!("fixtures/older-redirect/names-null.json"))
+        .expect("null names and table load");
+    let acme = registry.lookup("acme/x").unwrap();
+    assert_eq!(
+        acme.redirection("acme/x").unwrap().target,
+        "https://old.example/"
+    );
+    let written = serde_json::to_string(&registry).unwrap();
+    assert!(
+        !written.contains("\"names\"") && !written.contains("\"table\""),
+        "{written}"
+    );
+
+    // `"names": "exact"` by hand now changes the answer: with no row and no rule, a name
+    // is not held where an older version redirected it to the target.
+    let registry = load(include_str!(
+        "fixtures/older-redirect/names-exact-by-hand.json"
+    ))
+    .expect("loads");
+    let acme = registry.lookup("acme/x").unwrap();
+    assert_eq!(
+        acme.redirected("acme/x", None),
+        Some(ikigai_name::Redirected::NotHeld)
+    );
+
+    // These refuse the whole registry, naming the namespace.
+    for (text, want) in [
+        (
+            include_str!("fixtures/older-redirect/names-unknown-word.json"),
+            "must be any or exact",
+        ),
+        (
+            include_str!("fixtures/older-redirect/table-not-an-iri.json"),
+            "is not an IRI",
+        ),
+        (
+            include_str!("fixtures/older-redirect/target-empty.json"),
+            "names no target",
+        ),
+    ] {
+        let err = load(text).expect_err(want).to_string();
+        assert!(err.contains("\"acme\"") && err.contains(want), "{err}");
+    }
+}
