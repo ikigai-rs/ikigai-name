@@ -1753,3 +1753,107 @@ async fn one_table_that_cannot_be_read_is_left_alone_and_the_rest_answered() {
         .to_string();
     assert!(body.contains("The table of id is left alone"), "{body}");
 }
+
+fn digest12(bytes: &[u8]) -> String {
+    use ikigai_core::{ReprType, Representation};
+    let id = Representation::new(ReprType::new("application/json"), bytes.to_vec())
+        .content_id()
+        .to_string();
+    id[id.len() - 12..].to_string()
+}
+
+fn left_behind(dir: &Dir) -> Vec<String> {
+    let mut found = Vec::new();
+    for folder in [
+        dir.0.join("domain").join(HOST),
+        dir.0.join("console").join(HOST),
+    ] {
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            if name.contains(".next.") || name == "saving.json" {
+                found.push(name);
+            }
+        }
+    }
+    found
+}
+
+#[test]
+fn a_rename_that_fails_part_way_keeps_the_record_of_what_changed() {
+    let dir = dir();
+    let (store, _, table) = tabled(&dir);
+    let registry = dir.0.join("domain").join(HOST).join("registry.json");
+    let old = std::fs::read(&registry).unwrap();
+    // The table is renamed first, and then the registry's rename fails, as on a file made
+    // immutable.
+    ikigai_name_console::store::fail_rename_at(Some(1));
+    let both = [
+        point("id/ann", "https://example.org/new"),
+        point("doc/a", "https://example.org/b"),
+    ];
+    let err = store.commit(HOST, &both, AT, "t").unwrap_err().to_string();
+    assert!(err.contains("only part of this request was saved"), "{err}");
+    assert!(err.contains("doc/a"), "{err}");
+    assert_eq!(table_rows(&table)[0]["target"], "https://example.org/new");
+    assert_eq!(std::fs::read(&registry).unwrap(), old);
+    let changes = store.changes(HOST).unwrap();
+    assert_eq!(changes.len(), 1, "{changes:?}");
+    assert_eq!(changes[0].name, "id/ann");
+    assert_eq!(changes[0].id, 1);
+    assert_eq!(changes[0].through, None);
+    assert_eq!(changes[0].unsaved, ["doc/a"]);
+    // Nothing prepared is left behind, and the row has a version the history gave it.
+    assert!(left_behind(&dir).is_empty(), "{:?}", left_behind(&dir));
+    assert_eq!(store.row(HOST, "id/ann").unwrap().version, "1");
+    // And the history goes on from there.
+    let made = store
+        .commit(HOST, &[point("doc/a", "https://example.org/b")], AT, "t")
+        .unwrap();
+    assert_eq!(made[0].id, 2);
+}
+
+#[test]
+fn a_crash_after_the_first_rename_and_a_hand_edit_keep_the_record_of_what_changed() {
+    let dir = dir();
+    let (store, _, table) = tabled(&dir);
+    let registry = dir.0.join("domain").join(HOST).join("registry.json");
+    let log = dir.0.join("console").join(HOST).join("change.jsonl");
+    let (old_table, old_registry) = (
+        std::fs::read(&table).unwrap(),
+        std::fs::read(&registry).unwrap(),
+    );
+    let both = [
+        point("id/ann", "https://example.org/new"),
+        point("doc/a", "https://example.org/b"),
+    ];
+    store.commit(HOST, &both, AT, "t").unwrap();
+    let (new_table, new_registry) = (
+        std::fs::read(&table).unwrap(),
+        std::fs::read(&registry).unwrap(),
+    );
+    drop(store);
+    assert_ne!(old_table, new_table);
+    // The table was renamed, the console stopped, and the registry was edited by hand.
+    let hand = String::from_utf8(old_registry.clone())
+        .unwrap()
+        .replace("example.org/a", "example.org/hand");
+    std::fs::write(&registry, &hand).unwrap();
+    let canonical = std::fs::canonicalize(&registry).unwrap();
+    let next = canonical.with_file_name(format!("registry.next.2.{}", digest12(&old_registry)));
+    std::fs::write(&next, &new_registry).unwrap();
+    std::fs::write(
+        dir.0.join("console").join(HOST).join("saving.json"),
+        json!({"id": 2, "files": [[table, ["id/ann"]], [canonical, ["doc/a"]]]}).to_string(),
+    )
+    .unwrap();
+    let store = Store::open(&dir.0).unwrap();
+    // The hand edit stands, the table keeps its new row, and that row keeps its record.
+    assert_eq!(std::fs::read_to_string(&registry).unwrap(), hand);
+    assert_eq!(std::fs::read(&table).unwrap(), new_table);
+    let changes = store.changes(HOST).unwrap();
+    assert_eq!(changes.len(), 1, "{changes:?}");
+    assert_eq!(changes[0].name, "id/ann");
+    assert_eq!(changes[0].unsaved, ["doc/a"]);
+    assert!(left_behind(&dir).is_empty(), "{:?}", left_behind(&dir));
+    assert!(std::fs::read_to_string(&log).unwrap().lines().count() == 1);
+}
