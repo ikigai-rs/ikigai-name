@@ -1,5 +1,29 @@
 # Changelog
 
+## Unreleased
+
+- A redirect namespace may name a **table** of names (ledger #5412): `"table":
+  "urn:file:id.names.json"`, a document read through the kernel holding `{"rows": [...]}`,
+  each row a `name` with a `target` and optional `status`, or `retired` with a reason (410).
+  An exact row answers first, then the rules, then the target. With `"names": "exact"` the
+  namespace needs no target, and a name with no row and no rule is 404, counted as a miss
+  and not as a name resolved. A table is refused whole, naming the namespace and the row,
+  for a repeated name, a name not in canonical form, a target or status a rule would
+  refuse, an unknown key, a retired row with no reason, or more than
+  `limits.max_table_bytes` (default 16 MiB). A refused table answers that refusal for its
+  own namespace only; every other namespace is served as before. The resolution says
+  `row` in JSON, `name:row` in Turtle and `row:<name>` in the line. The owner reads rows at
+  `urn:name:namespace:prefix:{prefix}:name:{name}` and lists them at
+  `urn:name:namespace:prefix:{prefix}:name`.
+- **Upgrade.** An older registry loads and is written back unchanged on this version.
+  A registry naming a table on an **older version**: a namespace with `"names": "exact"`
+  and no target is refused there (the whole registry, naming it), which is loud. A
+  namespace that keeps a target **silently answers that target for every name**, including
+  the names its table retires, because older versions ignore `table` and `names`. Manual
+  step before running an older version: remove `target` from every namespace whose table
+  retires a name (so the older version refuses the registry instead of answering), or
+  stay on this version.
+
 ## 0.10.1
 
 - Moved the `git` feature's outbound HTTPS client to reqwest 0.13 (ledger #4712),

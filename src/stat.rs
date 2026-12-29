@@ -328,15 +328,22 @@ pub(crate) fn note_redirect(
     at: Option<&AsOf>,
     namespace: &crate::registry::Namespace,
     path: &str,
+    table: Option<&crate::table::Table>,
 ) {
+    use crate::registry::Redirected;
     if at.is_none() {
-        if let (Some(seen), Some(redirect)) = (seen, namespace.redirection(path)) {
-            let partition = redirect
+        let Some(seen) = seen else { return };
+        let partition = match namespace.redirected(path, table) {
+            // A row is neither a rule nor the fallback: it is counted only as resolved.
+            Some(Redirected::To(found)) if found.row.is_some() => return,
+            Some(Redirected::To(found)) => found
                 .rule
                 .map(|rule| Partition::Rule(rule.to_string()))
-                .unwrap_or(Partition::Miss);
-            seen.note_partition(inv, &namespace.prefix, path, partition);
-        }
+                .unwrap_or(Partition::Miss),
+            Some(Redirected::Retired { .. } | Redirected::NotHeld) => Partition::Miss,
+            None => return,
+        };
+        seen.note_partition(inv, &namespace.prefix, path, partition);
     }
 }
 

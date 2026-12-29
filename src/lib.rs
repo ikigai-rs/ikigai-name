@@ -43,6 +43,8 @@
 //! | `urn:name:git:{prefix}` | Source | the last good copy of a repository's file |
 //! | `urn:name:git-refresh:{prefix}` | Sink | read the repository again, and accept or refuse what it finds |
 //! | `urn:name:git-status:{prefix}` | Source | what those refreshes found, for the namespace's administrator |
+//! | `urn:name:namespace:prefix:{prefix}:name:{name}` | Source | one row of a redirect namespace's table, for its owner |
+//! | `urn:name:namespace:prefix:{prefix}:name` | Source | every row of that table, for its owner |
 //!
 //! `urn:name:registry`, `urn:name:resolve` and `urn:name:document` also answer as
 //! of a date, from the vocabulary's history rather than any cache; see [`history`].
@@ -50,6 +52,7 @@
 //! With the `git` build, opt-in host-run redirect target checks are in `target_health`.
 //! Opt-in verified delivery of a content name's bytes from a trustless gateway is in
 //! [`delivery`].
+//! A redirect namespace's table of names, each with its own target, is in [`table`].
 //! A delegation log the namespace holder signs with their own recovery key, checkable with
 //! this service stopped, is in [`delegation`].
 
@@ -71,6 +74,7 @@ pub mod repoint;
 pub mod resolution;
 pub mod rules;
 pub mod stat;
+pub mod table;
 #[cfg(feature = "git")]
 pub mod target_health;
 pub mod tenant;
@@ -87,7 +91,8 @@ use ikigai_core::{
     ReprType, Representation, Result, UriTemplate, Verb,
 };
 pub use registry::{
-    ClaimError, LoadError, Namespace, RedirectStatus, Redirection, Registry, Rule, Strategy,
+    ClaimError, LoadError, Namespace, RedirectStatus, Redirected, Redirection, Registry, Rule,
+    Strategy,
 };
 pub use resolution::{
     delegate, resolution_at_iri, resolution_endpoint, Resolution, DELEGATE_IRI, RESOLUTION_IRI,
@@ -327,6 +332,9 @@ pub fn space() -> ikigai_core::EndpointSpace {
         .bind(template(git::SOURCE_TEMPLATE), git::source())
         .bind(template(git::REFRESH_TEMPLATE), git::refresh())
         .bind(template(git::STATUS_TEMPLATE), git::status())
+        // One row before the list: the list's trailing `:name` is the row's prefix.
+        .bind(template(table::ROW_TEMPLATE), table::row())
+        .bind(template(table::ROWS_TEMPLATE), table::rows())
         .named(ikigai_core::space_iri("name"))
 }
 

@@ -223,6 +223,9 @@ fn strategy_from_args(inv: &Invocation<'_>) -> Result<Strategy> {
             target: required(inv, "target")?,
             status: status_arg(inv)?,
             rules: rules_arg(inv)?,
+            // A table is named by editing the registry; claiming writes none.
+            table: None,
+            names: Default::default(),
         }),
         "mirror" => Ok(Strategy::Mirror {
             origin: required(inv, "origin")?,
@@ -372,6 +375,10 @@ fn claim_error(prefix: &str, error: ClaimError) -> Error {
         },
         bad @ ClaimError::BadStatus(_) => Error::InvalidArgument {
             name: "status".into(),
+            detail: format!("the namespace {prefix:?}: {bad}"),
+        },
+        bad @ ClaimError::BadTable(_) => Error::InvalidArgument {
+            name: "target".into(),
             detail: format!("the namespace {prefix:?}: {bad}"),
         },
         bad @ ClaimError::BadContent(_) => Error::InvalidArgument {
@@ -969,6 +976,8 @@ mod tests {
         assert_eq!(
             store.read().namespaces[0].strategy,
             Strategy::Redirect {
+                table: None,
+                names: Default::default(),
                 target: "https://resmud.example/ns".into(),
                 status: RedirectStatus::default(),
                 rules: Vec::new(),
@@ -1023,6 +1032,8 @@ mod tests {
         assert_eq!(
             store.read().namespaces[0].strategy,
             Strategy::Redirect {
+                table: None,
+                names: Default::default(),
                 target: "https://resmud.example/ns".into(),
                 status: RedirectStatus::new(308).unwrap(),
                 rules: vec![Rule {
