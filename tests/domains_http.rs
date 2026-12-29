@@ -1,0 +1,534 @@
+//! A domain added, suspended and restored while the server runs, and the certificate
+//! permission a TLS proxy asks, through the real binary (ledger #5413).
+
+use std::collections::BTreeSet;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+const OLD: &str = "iriref.org";
+const NEW: &str = "urnid.org";
+
+fn write_site(root: &Path, host: &str, term: &str) {
+    let dir = root.join(host);
+    std::fs::create_dir_all(dir.join("vocab")).expect("site directory");
+    std::fs::write(
+        dir.join("vocab/core.ttl"),
+        format!(
+            "@prefix v: <https://{host}/resmud/core#> .\n\
+             @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n\
+             v:{term} a rdfs:Class ; rdfs:comment \"Minted under {host}.\" .\n"
+        ),
+    )
+    .expect("vocabulary");
+    std::fs::write(
+        dir.join("registry.json"),
+        r#"{"namespaces":[{"prefix":"resmud","owner":"urn:cap:name:admin:resmud","strategy":"hosted","source":"urn:file:vocab/core.ttl"}]}"#,
+    )
+    .expect("registry");
+}
+
+/// Replace the domain set, as an operator's tool would: whole, by rename.
+fn set_domains(root: &Path, domains: &[(&str, &str)]) {
+    let records: Vec<String> = domains
+        .iter()
+        .map(|(host, state)| {
+            format!(r#"{{"host":"{host}","state":"{state}","since":"2026-12-29T20:00:00Z"}}"#)
+        })
+        .collect();
+    let body = format!(r#"{{"domains":[{}]}}"#, records.join(","));
+    let next = root.join("domains.json.next");
+    std::fs::write(&next, body).expect("domain set");
+    std::fs::rename(next, root.join("domains.json")).expect("domain set in place");
+}
+
+struct Scratch(PathBuf);
+
+impl std::ops::Deref for Scratch {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn scratch_root() -> Scratch {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let root = std::env::temp_dir().join(format!("ikigai-name-domains-{}-{n}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("scratch root");
+    Scratch(root)
+}
+
+/// A root with OLD live and NEW's files written but NEW not in the set.
+fn one_live() -> Scratch {
+    let root = scratch_root();
+    write_site(&root, OLD, "Weapon");
+    write_site(&root, NEW, "Armor");
+    set_domains(&root, &[(OLD, "live")]);
+    root
+}
+
+struct Server {
+    child: Child,
+    addr: SocketAddr,
+}
+
+fn unique_addr() -> SocketAddr {
+    static GIVEN: Mutex<BTreeSet<SocketAddr>> = Mutex::new(BTreeSet::new());
+    loop {
+        let addr = TcpListener::bind("127.0.0.1:0")
+            .and_then(|l| l.local_addr())
+            .expect("an ephemeral port");
+        if GIVEN.lock().expect("the port list").insert(addr) {
+            return addr;
+        }
+    }
+}
+
+/// Whether an HTTP server answers at `addr`. A connection alone proves nothing:
+/// these tests open many short connections, so the port just released can be in
+/// use as some client's local port, which also makes a server fail to bind it.
+fn answers_http(addr: SocketAddr) -> bool {
+    let Ok(mut stream) = TcpStream::connect(addr) else {
+        return false;
+    };
+    let probe = "OPTIONS /-/style HTTP/1.1\r\nHost: probe.example\r\nConnection: close\r\n\r\n";
+    let timeout = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let mut answer = [0u8; 9];
+    timeout.is_ok()
+        && stream.write_all(probe.as_bytes()).is_ok()
+        && stream.read_exact(&mut answer).is_ok()
+        && answer == *b"HTTP/1.1 "
+}
+
+impl Server {
+    /// A server over `root`, on a fresh port each time one could not be bound.
+    fn start(root: &Path, args: &[&str]) -> Server {
+        for _ in 0..8 {
+            if let Some(server) = Server::try_start(root, args) {
+                return server;
+            }
+        }
+        panic!("ikigai-name-server never started: {args:?}");
+    }
+
+    /// `None` if the server exited before it answered, which is a port it could
+    /// not bind: a server refusing its configuration is tested on its own, below.
+    fn try_start(root: &Path, args: &[&str]) -> Option<Server> {
+        let addr = unique_addr();
+        let child = Command::new(env!("CARGO_BIN_EXE_ikigai-name-server"))
+            .arg("--listen")
+            .arg(addr.to_string())
+            .arg("--root")
+            .arg(root)
+            .args(args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn ikigai-name-server");
+        let mut server = Server { child, addr };
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !answers_http(server.addr) {
+            if server.child.try_wait().expect("poll the server").is_some() {
+                return None;
+            }
+            assert!(Instant::now() < deadline, "server never listened");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        Some(server)
+    }
+
+    /// One request, written exactly as given.
+    fn raw(&self, head: &str) -> Response {
+        let mut stream = TcpStream::connect(self.addr).expect("connect");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .expect("read timeout");
+        stream.write_all(head.as_bytes()).expect("send");
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).expect("receive");
+        Response::parse(&raw)
+    }
+
+    fn get_with(&self, host: &str, target: &str, headers: &[(&str, &str)]) -> Response {
+        let extra: String = headers
+            .iter()
+            .map(|(name, value)| format!("{name}: {value}\r\n"))
+            .collect();
+        self.raw(&format!(
+            "GET {target} HTTP/1.1\r\nHost: {host}\r\n{extra}Connection: close\r\n\r\n"
+        ))
+    }
+
+    fn get(&self, host: &str, target: &str) -> Response {
+        self.get_with(host, target, &[])
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+struct Response {
+    status: u16,
+    body: String,
+}
+
+impl Response {
+    fn parse(raw: &[u8]) -> Response {
+        let text = String::from_utf8_lossy(raw);
+        let (head, body) = text.split_once("\r\n\r\n").expect("a header block");
+        let status = head
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .expect("a status line");
+        Response {
+            status,
+            body: body.to_string(),
+        }
+    }
+}
+
+/// The server over `root` with `--domains`, and its permission listener's address.
+fn with_domains(root: &Path, more: &[&str]) -> (Server, SocketAddr) {
+    // A fresh permission port for each attempt: a released port can be any client's.
+    let (server, ask) = (0..8)
+        .find_map(|_| {
+            let ask = unique_addr();
+            let ask_text = ask.to_string();
+            let mut args = vec![
+                "--domains",
+                "domains.json",
+                "--ask-listen",
+                ask_text.as_str(),
+            ];
+            args.extend_from_slice(more);
+            Server::try_start(root, &args).map(|server| (server, ask))
+        })
+        .expect("ikigai-name-server never started with --domains");
+    // The first read of the set is immediate; wait for it to be served.
+    wait_for(
+        || server.get(OLD, "/resmud/core").status == 200,
+        "the first live domain",
+    );
+    (server, ask)
+}
+
+fn wait_for(mut done: impl FnMut() -> bool, what: &str) {
+    // The set is read every 2 seconds; allow several reads.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !done() {
+        assert!(Instant::now() < deadline, "never saw {what}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// The certificate permission for `domain`, asked of `addr`.
+fn ask(addr: SocketAddr, domain: &str) -> Response {
+    let mut stream = TcpStream::connect(addr).expect("connect to the permission listener");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("read timeout");
+    write!(
+        stream,
+        "GET /certificate?domain={domain} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+    )
+    .expect("send");
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).expect("receive");
+    Response::parse(&raw)
+}
+
+/// A thread that asks OLD for a name until stopped, and counts any answer but 200.
+struct Steady {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<(u64, u64)>>,
+}
+
+impl Steady {
+    fn start(addr: SocketAddr) -> Steady {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = stop.clone();
+        let handle = std::thread::spawn(move || {
+            let (mut ok, mut bad) = (0, 0);
+            while !flag.load(Ordering::Relaxed) {
+                let server = Probe(addr);
+                if server.status(OLD, "/resmud/core") == 200 {
+                    ok += 1;
+                } else {
+                    bad += 1;
+                }
+            }
+            (ok, bad)
+        });
+        Steady {
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn finish(mut self) -> (u64, u64) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.handle
+            .take()
+            .expect("running")
+            .join()
+            .expect("the steady thread")
+    }
+}
+
+struct Probe(SocketAddr);
+
+impl Probe {
+    fn status(&self, host: &str, target: &str) -> u16 {
+        let mut stream = TcpStream::connect(self.0).expect("connect");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .expect("read timeout");
+        write!(
+            stream,
+            "GET {target} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
+        )
+        .expect("send");
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).expect("receive");
+        Response::parse(&raw).status
+    }
+}
+
+fn add_suspend_and_restore(cache: &[&str]) {
+    let root = one_live();
+    let (server, permission) = with_domains(&root, cache);
+    let steady = Steady::start(server.addr);
+
+    // Not in the set: an unknown host.
+    assert_eq!(server.get(NEW, "/resmud/core").status, 421);
+    // Waiting answers nothing publicly either.
+    set_domains(&root, &[(OLD, "live"), (NEW, "waiting")]);
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(server.get(NEW, "/resmud/core").status, 421);
+    assert_eq!(ask(permission, NEW).status, 404);
+
+    // Live: served from its own directory, with no restart.
+    let added = Instant::now();
+    set_domains(&root, &[(OLD, "live"), (NEW, "live")]);
+    wait_for(
+        || server.get(NEW, "/resmud/core").status == 200,
+        "the new domain served",
+    );
+    assert!(
+        added.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        added.elapsed()
+    );
+    let page = server.get(NEW, "/resmud/core");
+    assert!(page.body.contains("Armor"), "{}", page.body);
+    assert!(
+        !page.body.contains("Weapon"),
+        "NEW served OLD's term: {}",
+        page.body
+    );
+    let old = server.get(OLD, "/resmud/core");
+    assert!(
+        old.body.contains("Weapon") && !old.body.contains("Armor"),
+        "{}",
+        old.body
+    );
+    assert_eq!(ask(permission, NEW).status, 200);
+
+    // Suspended: stops.
+    set_domains(&root, &[(OLD, "live"), (NEW, "suspended")]);
+    wait_for(
+        || server.get(NEW, "/resmud/core").status == 421,
+        "the domain suspended",
+    );
+    assert_eq!(ask(permission, NEW).status, 404);
+
+    // Restored, after its vocabulary changed while suspended: the new term, even with
+    // --cache-files, since a new admission keys its own cache entries.
+    write_site(&root, NEW, "Shield");
+    set_domains(&root, &[(OLD, "live"), (NEW, "live")]);
+    wait_for(
+        || server.get(NEW, "/resmud/core").status == 200,
+        "the domain restored",
+    );
+    let page = server.get(NEW, "/resmud/core");
+    assert!(page.body.contains("Shield"), "{}", page.body);
+
+    let (ok, bad) = steady.finish();
+    assert!(ok > 0, "the steady domain was never asked");
+    assert_eq!(
+        bad,
+        0,
+        "the steady domain failed {bad} of {} requests",
+        ok + bad
+    );
+}
+
+#[test]
+fn a_domain_is_added_suspended_and_restored_while_another_answers() {
+    add_suspend_and_restore(&[]);
+}
+
+#[test]
+fn the_same_holds_with_file_caching_on() {
+    add_suspend_and_restore(&["--cache-files"]);
+}
+
+#[test]
+fn a_domain_with_a_refused_registry_is_not_served_and_the_rest_keep_answering() {
+    let root = one_live();
+    std::fs::write(root.join(NEW).join("registry.json"), "{not json").expect("bad registry");
+    let (server, permission) = with_domains(&root, &[]);
+    let steady = Steady::start(server.addr);
+    set_domains(&root, &[(OLD, "live"), (NEW, "live")]);
+    wait_for(
+        || ask(permission, NEW).body.contains("registry is refused"),
+        "the refusal",
+    );
+    assert_eq!(ask(permission, NEW).status, 404);
+    assert_eq!(server.get(NEW, "/resmud/core").status, 421);
+    // Fixed, it is served on the next read.
+    write_site(&root, NEW, "Armor");
+    wait_for(
+        || server.get(NEW, "/resmud/core").status == 200,
+        "the fixed domain",
+    );
+    let (ok, bad) = steady.finish();
+    assert!(ok > 0);
+    assert_eq!(bad, 0, "the steady domain failed {bad} times");
+}
+
+#[test]
+fn a_refused_domain_set_keeps_the_last_one() {
+    let root = one_live();
+    let (server, _) = with_domains(&root, &[]);
+    std::fs::write(root.join("domains.json"), "{\"domains\": [oops").expect("broken set");
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(server.get(OLD, "/resmud/core").status, 200);
+}
+
+#[test]
+fn the_permission_answers_for_each_state_and_an_unknown_host() {
+    let root = one_live();
+    write_site(&root, "idref.org", "Ring");
+    write_site(&root, "gone.example", "Old");
+    let (server, permission) = with_domains(&root, &[]);
+    set_domains(
+        &root,
+        &[
+            (OLD, "live"),
+            (NEW, "waiting"),
+            ("idref.org", "suspended"),
+            ("gone.example", "left"),
+        ],
+    );
+    wait_for(
+        || ask(permission, NEW).body.contains("waiting"),
+        "the new set",
+    );
+    let cases = [
+        (OLD, 200, "live"),
+        (NEW, 404, "waiting"),
+        ("idref.org", 404, "suspended"),
+        ("gone.example", 404, "left"),
+        ("nobody.example", 404, "not in the domain set"),
+        ("Bad.example", 400, "not a lowercase host"),
+    ];
+    for (host, status, says) in cases {
+        let started = Instant::now();
+        let answer = ask(permission, host);
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "{host}: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(answer.status, status, "{host}: {}", answer.body);
+        assert!(answer.body.contains(says), "{host}: {}", answer.body);
+    }
+    drop(server);
+}
+
+#[test]
+fn the_public_listener_never_answers_the_permission() {
+    let root = one_live();
+    let (server, _) = with_domains(&root, &[]);
+    for host in [OLD, "localhost"] {
+        let answer = server.get(host, &format!("/certificate?domain={OLD}"));
+        assert_ne!(answer.status, 200, "{host}: {}", answer.body);
+        assert!(!answer.body.contains("yes"), "{host}: {}", answer.body);
+    }
+}
+
+#[test]
+fn the_permission_listens_on_loopback_only_and_needs_a_domain_set() {
+    let root = one_live();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_ikigai-name-server"))
+            .arg("--listen")
+            .arg("127.0.0.1:0")
+            .arg("--root")
+            .arg(&*root)
+            .args(args)
+            .output()
+            .expect("run ikigai-name-server")
+    };
+    let cases: [(&[&str], &str); 4] = [
+        (
+            &["--domains", "domains.json", "--ask-listen", "0.0.0.0:0"],
+            "not a loopback address",
+        ),
+        (
+            &["--ask-listen", "127.0.0.1:0"],
+            "--ask-listen needs --domains",
+        ),
+        (&["--domains", "missing.json"], "cannot resolve --domains"),
+        (
+            &["--domains", "domains.json", "--count-names"],
+            "does not combine with --count-names",
+        ),
+    ];
+    for (args, says) in cases {
+        let out = run(args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(says), "{args:?}: {stderr}");
+    }
+}
+
+#[test]
+fn tenant_flags_keep_working_beside_a_domain_set() {
+    let root = one_live();
+    set_domains(&root, &[(NEW, "live")]);
+    let server = Server::start(&root, &["--tenant", OLD, "--domains", "domains.json"]);
+    wait_for(
+        || server.get(NEW, "/resmud/core").status == 200,
+        "the live domain",
+    );
+    assert_eq!(server.get(OLD, "/resmud/core").status, 200);
+    set_domains(&root, &[]);
+    wait_for(
+        || server.get(NEW, "/resmud/core").status == 421,
+        "the domain removed",
+    );
+    assert_eq!(
+        server.get(OLD, "/resmud/core").status,
+        200,
+        "a --tenant host stays"
+    );
+}

@@ -37,17 +37,20 @@ use std::sync::Arc;
 /// The IRI prefix the public document routes resolve under (see `routes`).
 const DOC_PREFIX: &str = "urn:name:doc:";
 
+/// The registry files to read now: one per host served, which `--domains` changes.
+pub type Registries = Arc<dyn Fn() -> Vec<PathBuf> + Send + Sync>;
+
 /// The overlay: `inner` with redirect paths described without faces.
 pub struct RedirectFaces {
     inner: Arc<dyn Space>,
-    registries: Vec<PathBuf>,
+    registries: Registries,
 }
 
 impl RedirectFaces {
     /// Wrap `inner`, reading the registry files at `registries`: one per tenant, or the
     /// root's one for a server with no tenants.
-    pub fn new(inner: Arc<dyn Space>, registries: Vec<PathBuf>) -> RedirectFaces {
-        Registry::reserve_for_tenants(registries.len());
+    pub fn new(inner: Arc<dyn Space>, registries: Registries) -> RedirectFaces {
+        Registry::reserve_for_tenants(registries().len());
         RedirectFaces { inner, registries }
     }
 
@@ -55,7 +58,10 @@ impl RedirectFaces {
     /// at least. A registry that cannot be read keeps the strict faces.
     fn redirects(&self, name: &str) -> bool {
         let mut claimed = false;
-        for file in &self.registries {
+        let files = (self.registries)();
+        // A domain set can grow while serving: keep a cached version for each.
+        Registry::reserve_for_tenants(files.len());
+        for file in &files {
             let Some(registry) = std::fs::read(file)
                 .ok()
                 .and_then(|bytes| Registry::cached(&bytes).ok())

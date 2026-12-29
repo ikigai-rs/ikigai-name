@@ -2,6 +2,16 @@
 
 ## Unreleased (0.11.0)
 
+- **Domains as data** (ledger #5413): `--domains FILE` names a domain set under `--root`
+  (`urn:name:domain`, `urn:name:domain:name:{host}`; states `waiting`, `live`,
+  `suspended`, `left`, each with `since`). The server reads it every 2 seconds, uncached
+  even with `--cache-files`, and serves a `live` domain from `--root/HOST` without a
+  restart; a suspended one stops within the same 2 seconds. A live domain whose directory
+  is missing or shared, or whose registry is refused, is logged and not served, and the
+  other domains keep answering. `--ask-listen ADDR` answers a TLS proxy's certificate
+  question (`GET /certificate?domain=HOST`, Caddy's `on_demand_tls` `ask`) on a loopback
+  listener of its own: 200 for a live, served domain only. A server started with
+  `--tenant` flags only behaves as before. New library module `ikigai_name::domain`.
 - **Breaking** (library): `Strategy::Redirect` gains `table` and `names`; `Redirection`
   gains `row`; `Limits` gains `max_table_bytes`; `Resolution` gains `row`; `ClaimError`
   gains `BadTable`. Code that builds or matches these exhaustively must name the new
