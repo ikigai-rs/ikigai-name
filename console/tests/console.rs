@@ -1487,3 +1487,100 @@ async fn a_row_is_the_same_resource_as_a_name_and_needs_the_owner() {
     assert!(e.is_err(), "{e:?}");
     assert_eq!(std::fs::read(&table).unwrap(), rows);
 }
+
+#[tokio::test]
+async fn a_trial_counts_the_names_people_already_asked_for_and_records_nothing() {
+    let dir = dir();
+    let (store, kernel, table) = tabled(&dir);
+    store
+        .commit(HOST, &[point("doc/b", "https://example.org/b")], AT, "t")
+        .unwrap();
+    let seen = dir.0.join("domain").join(HOST).join("seen");
+    std::fs::create_dir_all(&seen).unwrap();
+    let sets = [
+        (
+            "id.2026-11.json",
+            json!({"period": "2026-11", "names": ["id/ann", "id/zed"], "dropped": 0}),
+        ),
+        (
+            "doc~2Fb.2026-12.json",
+            json!({"period": "2026-12", "names": ["doc/b", "doc/b/x"], "dropped": 0}),
+        ),
+        ("doc~2Fb.periods.json", json!({"periods": ["2026-12"]})),
+    ];
+    for (file, set) in &sets {
+        std::fs::write(seen.join(file), set.to_string()).unwrap();
+    }
+    let files = |d: &std::path::Path| {
+        let mut all: Vec<_> = std::fs::read_dir(d)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        all.sort();
+        all.into_iter()
+            .map(|p| (p.clone(), std::fs::read(p).unwrap_or_default()))
+            .collect::<Vec<_>>()
+    };
+    let before = (
+        files(&seen),
+        files(&dir.0.join("domain").join(HOST)),
+        store.changes(HOST).unwrap(),
+    );
+    // A row answers for itself alone.
+    let ann = store
+        .trial(HOST, &point("id/ann", "https://example.org/2"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(ann.asked, ["id/ann"]);
+    assert!(
+        ann.warnings
+            .iter()
+            .any(|w| w.contains("People have asked for id/ann")),
+        "{:?}",
+        ann.warnings
+    );
+    // An entry answers for every name below it too.
+    let doc = store
+        .trial(HOST, &retire("doc/b", "gone"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(doc.asked, ["doc/b", "doc/b/x"]);
+    // A name nobody asked for, and a change that changes nothing, count nothing.
+    let new = store
+        .trial(HOST, &point("id/new", "https://example.org/n"))
+        .unwrap()
+        .unwrap();
+    assert!(new.asked.is_empty());
+    let same = store
+        .trial(HOST, &point("id/ann", "https://example.org/ann"))
+        .unwrap()
+        .unwrap();
+    assert!(same.asked.is_empty());
+    // Through the API, as JSON.
+    let answer = ask(
+        &kernel,
+        &owner(HOST),
+        Verb::Source,
+        &domain(HOST, ":trial"),
+        &[("name", "doc/b"), ("reason", "gone")],
+    )
+    .await
+    .unwrap();
+    assert_eq!(answer["asked"], json!(["doc/b", "doc/b/x"]), "{answer}");
+    // Nothing was written or recorded.
+    let after = (
+        files(&seen),
+        files(&dir.0.join("domain").join(HOST)),
+        store.changes(HOST).unwrap(),
+    );
+    assert_eq!(after, before);
+    // And a real write later does what the trial said: the name asked for now answers the new way.
+    store
+        .commit(HOST, &[point("id/ann", "https://example.org/2")], AT, "t")
+        .unwrap();
+    assert_eq!(table_rows(&table)[0]["target"], "https://example.org/2");
+    assert!(matches!(
+        store.resolve(HOST, "id/ann").unwrap(),
+        Resolved::Answers { answer, .. } if Some(answer.clone()) != ann.before && answer == ann.after
+    ));
+}

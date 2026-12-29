@@ -35,7 +35,7 @@ The API is the same resources the pages show. A browser gets a page; a program g
 | `/domain/name/{host}/namespace/prefix/{prefix}/name/{name}` | GET, PUT, DELETE | one name; DELETE takes its reason as `?reason=` |
 | `/domain/name/{host}/change` | GET, POST | the history, newest first, `?name=` for one name; POST makes one change, or a list that is made whole or not at all |
 | `/domain/name/{host}/change/id/{id}` | GET | one change |
-| `/domain/name/{host}/trial` | GET | what a change would do; writes nothing |
+| `/domain/name/{host}/trial` | GET | what a change would do; writes nothing. `asked` lists the names people already asked for (the resolver's `seen/` sets, kept with `--count-names`) that would answer differently |
 | `/domain/name/{host}/resolution` | GET | what the resolver answers for a name once the domain is live |
 | `/domain/name/{host}/setup` | GET | what is done and what is missing |
 | `/domain/name/{host}/export` | GET | the registry and the whole history |

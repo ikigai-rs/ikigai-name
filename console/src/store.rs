@@ -217,6 +217,9 @@ pub struct Plan {
     pub undoes: Option<u64>,
     /// What the person should know before saying yes.
     pub warnings: Vec<String>,
+    /// The names people already asked for (the resolver's `seen/` sets, `--count-names`) that
+    /// would answer differently, sorted; filled by a trial only.
+    pub asked: Vec<String>,
 }
 
 /// Why a change is refused: which part of it, and a sentence.
@@ -752,6 +755,7 @@ impl Book {
                         version: done.id.to_string(),
                         undoes: Some(id),
                         warnings: Vec::new(),
+                        asked: Vec::new(),
                     });
                 }
                 // The registry may also have been edited by hand since, which no change records.
@@ -907,6 +911,7 @@ impl Book {
             version,
             undoes,
             warnings,
+            asked: Vec::new(),
         })
     }
 
@@ -1461,9 +1466,71 @@ impl Store {
         Ok(Resolved::Answers { by, answer })
     }
 
-    /// What `proposal` would do. Writes nothing.
+    /// What `proposal` would do, and which names people already asked for would answer
+    /// differently. Writes nothing, and records nothing.
     pub fn trial(&self, host: &str, proposal: &Proposal) -> Result<Result<Plan, Problem>, Error> {
-        Ok(self.book(host)?.plan(proposal))
+        let book = self.book(host)?;
+        let mut plan = match book.plan(proposal) {
+            Ok(plan) => plan,
+            Err(problem) => return Ok(Err(problem)),
+        };
+        if plan.before.as_ref() == Some(&plan.after) {
+            return Ok(Ok(plan));
+        }
+        // A row answers for its own name; an entry for every name below it too.
+        let row = book.sheet_of(&plan.name).is_some();
+        let below = format!("{}/", plan.name);
+        plan.asked = self
+            .asked(host)?
+            .into_iter()
+            .filter(|n| *n == plan.name || (!row && n.starts_with(&below)))
+            .collect();
+        if let Some(first) = plan.asked.first() {
+            let count = plan.asked.len();
+            plan.warnings.push(if count == 1 {
+                format!("People have asked for {first}, and it would answer differently.")
+            } else {
+                format!(
+                    "People have asked for {count} names that would answer differently, {first} \
+                     among them."
+                )
+            });
+        }
+        Ok(Ok(plan))
+    }
+
+    /// Every name the resolver has counted for a domain, in any month: the sets `--count-names`
+    /// keeps in `seen/` beside the registry, read as they are. Only names and months are there.
+    fn asked(&self, host: &str) -> Result<Vec<String>, Error> {
+        let registry = self.registry_path(host);
+        let dir = registry.parent().unwrap_or(Path::new(".")).join("seen");
+        let listed = match fs::read_dir(&dir) {
+            Ok(listed) => listed,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(io(&dir, e)),
+        };
+        let mut names = std::collections::BTreeSet::new();
+        for entry in listed {
+            let path = entry.map_err(|e| io(&dir, e))?.path();
+            let file = path.file_name().map(|f| f.to_string_lossy().into_owned());
+            // `{prefix}.{yyyy-mm}.json`, and not the list of months or the partitions.
+            let wanted =
+                file.is_some_and(|f| f.ends_with(".json") && !f.ends_with(".periods.json"));
+            if !wanted || !path.is_file() {
+                continue;
+            }
+            let Ok(bytes) = fs::read(&path) else { continue };
+            let Ok(set) = serde_json::from_slice::<Value>(&bytes) else {
+                continue;
+            };
+            let found = set["names"].as_array().into_iter().flatten();
+            names.extend(
+                found
+                    .filter_map(Value::as_str)
+                    .map(|n| n.trim_matches('/').to_string()),
+            );
+        }
+        Ok(names.into_iter().collect())
     }
 
     /// Make every change of `proposals`, or none of them. One that changes nothing is not

@@ -9,6 +9,10 @@
   the record and the rename is finished, or undone when a file was edited meanwhile, at the next
   start. The history of a table's names starts at this upgrade; an older console leaves the table
   alone again and ignores `*.next.*` files beside it.
+- The console's trial answers `asked`: the names already counted in the domain's `seen/`
+  (`--count-names`) that the change would answer differently, a row for itself and an entry
+  for every name below it too, with a warning in words. It reads the sets as they are and
+  records nothing.
 - **Domains as data** (ledger #5413): `--domains FILE` names a domain set under `--root`
   (`urn:name:domain`, `urn:name:domain:name:{host}`; states `waiting`, `live`,
   `suspended`, `left`, each with `since`). The server reads it every 2 seconds, uncached
