@@ -657,6 +657,19 @@ fn table_file(iri: &str) -> Option<PathBuf> {
     fine.then(|| PathBuf::from(rest))
 }
 
+/// The first part of `file`, below `dir`, that is a link, if one is.
+fn linked(dir: &Path, file: &Path) -> Option<PathBuf> {
+    let mut at = PathBuf::new();
+    for part in file.components() {
+        at.push(part);
+        let link = fs::symlink_metadata(dir.join(&at)).is_ok_and(|m| m.file_type().is_symlink());
+        if link {
+            return Some(at);
+        }
+    }
+    None
+}
+
 /// A file a write prepared: its new bytes, where it goes, the prepared file, the bytes it
 /// replaces, and what it is, in words.
 type Prepared<'a> = (&'a [u8], &'a Path, &'a Path, &'a [u8], &'static str);
@@ -1512,6 +1525,19 @@ impl Store {
             };
             // A path, as the console's names are; a table under an IRI joins its rows with `:`.
             if entry["strategy"] != "redirect" || prefix.contains(':') {
+                continue;
+            }
+            // The resolver follows no link, and neither does the console: a table that is one,
+            // or that is reached through a linked folder, is left alone.
+            if let Some(link) = linked(dir, &file) {
+                left.push((
+                    prefix.to_string(),
+                    format!(
+                        "{} is a link, and the resolver follows no link, so this table is not \
+                         changed here",
+                        link.display()
+                    ),
+                ));
                 continue;
             }
             let path = dir.join(file);

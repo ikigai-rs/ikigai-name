@@ -1768,7 +1768,10 @@ fn left_behind(dir: &Dir) -> Vec<String> {
         dir.0.join("domain").join(HOST),
         dir.0.join("console").join(HOST),
     ] {
-        for entry in std::fs::read_dir(folder).unwrap() {
+        let Ok(listed) = std::fs::read_dir(folder) else {
+            continue;
+        };
+        for entry in listed {
             let name = entry.unwrap().file_name().to_string_lossy().into_owned();
             if name.contains(".next.") || name == "saving.json" {
                 found.push(name);
@@ -1885,4 +1888,47 @@ fn a_trial_counts_every_name_asked_for_and_lists_the_first_hundred() {
         "{:?}",
         plan.warnings
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_table_that_is_a_link_or_behind_a_linked_folder_is_left_alone() {
+    let dir = dir();
+    let (store, _, table) = tabled(&dir);
+    let folder = table.parent().unwrap().to_path_buf();
+    // The table is a link to a file beside it.
+    std::fs::rename(&table, folder.join("real.json")).unwrap();
+    std::os::unix::fs::symlink("real.json", &table).unwrap();
+    let left = store.left(HOST).unwrap();
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert_eq!(left[0].0, "id");
+    assert!(left[0].1.contains("is a link"), "{left:?}");
+    store
+        .commit(HOST, &[point("id/ann", "https://example.org/x")], AT, "t")
+        .unwrap_err();
+    assert!(std::fs::symlink_metadata(&table)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    // A table reached through a linked folder.
+    std::fs::remove_file(&table).unwrap();
+    std::fs::create_dir(folder.join("real")).unwrap();
+    std::fs::rename(
+        folder.join("real.json"),
+        folder.join("real").join("names.json"),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink("real", folder.join("t")).unwrap();
+    let registry = folder.join("registry.json");
+    let text = std::fs::read_to_string(&registry)
+        .unwrap()
+        .replace("urn:file:id.names.json", "urn:file:t/names.json");
+    std::fs::write(&registry, text).unwrap();
+    let left = store.left(HOST).unwrap();
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert!(left[0].1.starts_with("t is a link"), "{left:?}");
+    store
+        .commit(HOST, &[point("id/ann", "https://example.org/x")], AT, "t")
+        .unwrap_err();
+    assert!(left_behind(&dir).is_empty());
 }
