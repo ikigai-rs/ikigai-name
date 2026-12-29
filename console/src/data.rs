@@ -173,6 +173,7 @@ pub(crate) fn plan_json(host: &str, plan: &Plan) -> Value {
         "undoes": plan.undoes,
         "warnings": plan.warnings,
         "asked": plan.asked,
+        "also": plan.also,
     })
 }
 

@@ -114,6 +114,9 @@ pub struct Change {
     pub before: Option<Answer>,
     /// What it answers now.
     pub after: Answer,
+    /// The other names the same row answers for, under another entry that names the same table.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub also: Vec<String>,
 }
 
 /// A domain's record.
@@ -220,6 +223,9 @@ pub struct Plan {
     /// The names people already asked for (the resolver's `seen/` sets, `--count-names`) that
     /// would answer differently, sorted; filled by a trial only.
     pub asked: Vec<String>,
+    /// The other names this change changes too: the same row under another entry that names the
+    /// same table.
+    pub also: Vec<String>,
 }
 
 /// Why a change is refused: which part of it, and a sentence.
@@ -510,15 +516,23 @@ struct Checked {
 }
 
 /// A table of names the console can change: one `urn:file:` table of a redirect entry, which
-/// the resolver would serve.
+/// the resolver would serve. Two entries may name the same file; each is a sheet, and both
+/// share one [`Leaf`], so a request prepares and writes each file once.
 #[derive(Debug, Clone)]
 struct Sheet {
     /// The entry's prefix: `id`.
     prefix: String,
-    /// The file, in the domain's folder.
-    path: PathBuf,
     /// The status a row with none answers with: the entry's.
     status: u16,
+    /// Its file, in [`Book::leaves`].
+    leaf: usize,
+}
+
+/// One table file, read once for one request.
+#[derive(Debug, Clone)]
+struct Leaf {
+    /// The file, in the domain's folder.
+    path: PathBuf,
     /// The bytes as read, to see an edit made meanwhile.
     read: Arc<Vec<u8>>,
     /// What they say, and what this request has made of it.
@@ -527,7 +541,7 @@ struct Sheet {
     changed: bool,
 }
 
-impl Sheet {
+impl Leaf {
     fn rows(&self) -> &[Value] {
         self.value
             .get("rows")
@@ -542,7 +556,9 @@ impl Sheet {
             .iter()
             .find(|r| r.get("name").and_then(Value::as_str) == Some(below))
     }
+}
 
+impl Sheet {
     fn answer(&self, row: &Value) -> Answer {
         let text = |key: &str| row.get(key).and_then(Value::as_str);
         match (text("retired"), text("target")) {
@@ -559,7 +575,9 @@ impl Sheet {
             },
         }
     }
+}
 
+impl Leaf {
     /// Put `answer` in the row of `below`, in its place, or after the others for a new name.
     fn set(&mut self, below: &str, answer: &Answer) {
         let row = match answer {
@@ -620,8 +638,9 @@ struct Book {
     read: Checked,
     registry: Arc<Value>,
     past: Arc<Past>,
-    // The tables of names this console may change.
+    // The tables of names this console may change, and their files.
     sheets: Vec<Sheet>,
+    leaves: Vec<Leaf>,
     // What this request has changed so far.
     made: Vec<Change>,
 }
@@ -683,7 +702,7 @@ impl Book {
             .filter_map(|e| Some(self.row_of(e.get("prefix")?.as_str()?, e)))
             .collect();
         for sheet in &self.sheets {
-            rows.extend(sheet.rows().iter().filter_map(|row| {
+            rows.extend(self.leaves[sheet.leaf].rows().iter().filter_map(|row| {
                 let below = row.get("name")?.as_str()?;
                 Some(self.row_in(&format!("{}/{below}", sheet.prefix), sheet, row))
             }));
@@ -695,7 +714,7 @@ impl Book {
     fn row(&self, name: &str) -> Option<Row> {
         if let Some((n, below)) = self.sheet_of(name) {
             let sheet = &self.sheets[n];
-            return Some(self.row_in(name, sheet, sheet.row(below)?));
+            return Some(self.row_in(name, sheet, self.leaves[sheet.leaf].row(below)?));
         }
         Some(self.row_of(name, self.entry(name)?))
     }
@@ -706,6 +725,21 @@ impl Book {
             let below = name.strip_prefix(&sheet.prefix)?.strip_prefix('/')?;
             (!below.is_empty()).then_some((n, below))
         })
+    }
+
+    /// The other names the row of `name` answers for: the same row under another entry that
+    /// names the same file.
+    fn also(&self, name: &str) -> Vec<String> {
+        let Some((n, below)) = self.sheet_of(name) else {
+            return Vec::new();
+        };
+        let leaf = self.sheets[n].leaf;
+        self.sheets
+            .iter()
+            .enumerate()
+            .filter(|(m, s)| *m != n && s.leaf == leaf)
+            .map(|(_, s)| format!("{}/{below}", s.prefix))
+            .collect()
     }
 
     /// A row of a table, as a name: versioned as an entry is, by its history and its row.
@@ -756,6 +790,7 @@ impl Book {
                         undoes: Some(id),
                         warnings: Vec::new(),
                         asked: Vec::new(),
+                        also: Vec::new(),
                     });
                 }
                 // The registry may also have been edited by hand since, which no change records.
@@ -903,7 +938,14 @@ impl Book {
             };
             return Err(Problem::conflict("name", sentence));
         }
-        let warnings = self.warnings(&name, &wanted)?;
+        let mut warnings = self.warnings(&name, &wanted)?;
+        let also = self.also(&name);
+        if !also.is_empty() {
+            warnings.push(format!(
+                "The same row of the same table also answers for {}, which changes too.",
+                also.join(", ")
+            ));
+        }
         Ok(Plan {
             before: now.map(|r| r.answer),
             after: wanted,
@@ -912,6 +954,7 @@ impl Book {
             undoes,
             warnings,
             asked: Vec::new(),
+            also,
         })
     }
 
@@ -963,7 +1006,8 @@ impl Book {
     fn apply(&mut self, plan: &Plan) {
         if let Some((n, below)) = self.sheet_of(&plan.name) {
             let below = below.to_string();
-            self.sheets[n].set(&below, &plan.after);
+            let leaf = self.sheets[n].leaf;
+            self.leaves[leaf].set(&below, &plan.after);
             return;
         }
         // What else the entry says (`public`, or a field this console does not know) is kept.
@@ -1308,13 +1352,14 @@ impl Store {
                 checked
             }
         };
-        let sheets = self.sheets(host, &read)?;
+        let (sheets, leaves) = self.sheets(host, &read)?;
         Ok(Book {
             host: host.to_string(),
             registry: read.value.clone(),
             read,
             past: self.past(host)?,
             sheets,
+            leaves,
             made: Vec::new(),
         })
     }
@@ -1322,8 +1367,9 @@ impl Store {
     /// The tables of a registry that this console may change: a redirect entry's `urn:file:`
     /// table that is there and that the resolver would serve. Any other table is left alone, and
     /// its names are refused as before.
-    fn sheets(&self, host: &str, read: &Checked) -> Result<Vec<Sheet>, Error> {
+    fn sheets(&self, host: &str, read: &Checked) -> Result<(Vec<Sheet>, Vec<Leaf>), Error> {
         let mut sheets = Vec::new();
+        let mut leaves: Vec<Leaf> = Vec::new();
         let dir = self.registry_path(host);
         let dir = dir.parent().unwrap_or(Path::new("."));
         let entries = read.value["namespaces"].as_array().into_iter().flatten();
@@ -1343,6 +1389,21 @@ impl Store {
                 continue;
             }
             let path = dir.join(file);
+            let status = entry["status"]
+                .as_u64()
+                .and_then(|s| u16::try_from(s).ok())
+                .unwrap_or_else(|| RedirectStatus::default().code());
+            // A file another entry names already: one leaf, so it is prepared and written once.
+            if let Some(leaf) = leaves.iter().position(|l| l.path == path) {
+                if ikigai_name::table::Table::parse_for(namespace, &leaves[leaf].read).is_ok() {
+                    sheets.push(Sheet {
+                        prefix: prefix.to_string(),
+                        status,
+                        leaf,
+                    });
+                }
+                continue;
+            }
             let bytes = match fs::read(&path) {
                 Ok(bytes) => bytes,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
@@ -1356,17 +1417,17 @@ impl Store {
             };
             sheets.push(Sheet {
                 prefix: prefix.to_string(),
+                status,
+                leaf: leaves.len(),
+            });
+            leaves.push(Leaf {
                 path,
-                status: entry["status"]
-                    .as_u64()
-                    .and_then(|s| u16::try_from(s).ok())
-                    .unwrap_or_else(|| RedirectStatus::default().code()),
                 read: Arc::new(bytes),
                 value,
                 changed: false,
             });
         }
-        Ok(sheets)
+        Ok((sheets, leaves))
     }
 
     /// A domain's record.
@@ -1591,6 +1652,7 @@ impl Store {
                 through: None,
                 before: plan.before,
                 after: plan.after,
+                also: plan.also,
             });
         }
         let mut made = std::mem::take(&mut book.made);
@@ -1610,20 +1672,22 @@ impl Store {
             .map_err(|e| Error::Conflict(format!("the registry would be refused: {e}")))?;
         // And a whole table for one bad row.
         let mut tables = Vec::new();
-        for sheet in book.sheets.iter().filter(|s| s.changed) {
-            let mut table = serde_json::to_vec_pretty(&sheet.value)
+        for (n, leaf) in book.leaves.iter().enumerate().filter(|(_, l)| l.changed) {
+            let mut table = serde_json::to_vec_pretty(&leaf.value)
                 .map_err(|e| Error::Endpoint(e.to_string()))?;
             table.push(b'\n');
-            if let Some(namespace) = registry.lookup(&sheet.prefix) {
-                ikigai_name::table::Table::parse_for(namespace, &table).map_err(|e| {
-                    Error::Conflict(format!(
-                        "the table of {} would be refused: {e}",
-                        sheet.prefix
-                    ))
-                })?;
+            for sheet in book.sheets.iter().filter(|s| s.leaf == n) {
+                if let Some(namespace) = registry.lookup(&sheet.prefix) {
+                    ikigai_name::table::Table::parse_for(namespace, &table).map_err(|e| {
+                        Error::Conflict(format!(
+                            "the table of {} would be refused: {e}",
+                            sheet.prefix
+                        ))
+                    })?;
+                }
             }
-            let next = pending_of(&sheet.path, last, &digest_of(&sheet.read));
-            tables.push((sheet, table, next));
+            let next = pending_of(&leaf.path, last, &digest_of(&leaf.read));
+            tables.push((leaf, table, next));
         }
         let path = self.registry_file(host)?;
         let next = path.with_file_name(format!("{PENDING}{last}.{}", digest_of(&book.read.bytes)));
@@ -1664,17 +1728,17 @@ impl Store {
         host: &str,
         book: &Book,
         made: &[Change],
-        tables: &[(&Sheet, Vec<u8>, PathBuf)],
+        tables: &[(&Leaf, Vec<u8>, PathBuf)],
         registry: Option<(&[u8], &Path, &Path)>,
     ) -> Result<(), Error> {
         let mut files: Vec<Prepared<'_>> = tables
             .iter()
-            .map(|(sheet, bytes, next)| {
+            .map(|(leaf, bytes, next)| {
                 (
                     &bytes[..],
-                    sheet.path.as_path(),
+                    leaf.path.as_path(),
                     next.as_path(),
-                    &sheet.read[..],
+                    &leaf.read[..],
                     "a table",
                 )
             })

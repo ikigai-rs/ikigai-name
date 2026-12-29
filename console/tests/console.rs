@@ -1644,3 +1644,48 @@ async fn a_table_edited_by_hand_is_shown_by_the_door_and_a_trial_hears_new_count
         .unwrap();
     assert!(after.to_string().contains("People have asked"), "{after}");
 }
+
+#[test]
+fn two_entries_that_name_one_table_share_one_file_and_say_so() {
+    let dir = dir();
+    let (store, _, table) = tabled(&dir);
+    let registry = dir.0.join("domain").join(HOST).join("registry.json");
+    let mut value: Value = serde_json::from_slice(&std::fs::read(&registry).unwrap()).unwrap();
+    value["namespaces"].as_array_mut().unwrap().push(json!({
+        "prefix": "alt", "owner": "urn:cap:name:admin:alt", "strategy": "redirect",
+        "names": "exact", "table": "urn:file:id.names.json"}));
+    std::fs::write(&registry, value.to_string()).unwrap();
+    let plan = store
+        .trial(HOST, &point("id/ann", "https://example.org/t"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(plan.also, ["alt/ann"]);
+    assert!(
+        plan.warnings.iter().any(|w| w.contains("alt/ann")),
+        "{:?}",
+        plan.warnings
+    );
+    let made = store
+        .commit(
+            HOST,
+            &[
+                point("id/ann", "https://example.org/1"),
+                point("alt/ann", "https://example.org/2"),
+            ],
+            AT,
+            "t",
+        )
+        .unwrap();
+    assert_eq!(made.len(), 2);
+    assert_eq!(made[0].also, ["alt/ann"]);
+    assert_eq!(made[1].also, ["id/ann"]);
+    let rows = table_rows(&table);
+    assert_eq!(rows[0]["target"], "https://example.org/2", "{rows:?}");
+    assert_eq!(store.changes(HOST).unwrap(), made);
+    let files: Vec<_> = std::fs::read_dir(dir.0.join("domain").join(HOST))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|f| f.contains(".next."))
+        .collect();
+    assert!(files.is_empty(), "{files:?}");
+}
