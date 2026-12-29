@@ -1,0 +1,99 @@
+# ikigai-name-console
+
+Pages and an API for the owner of a domain of persistent names.
+
+```sh
+cargo run -p ikigai-name-console -- ~/srv/console --as ann
+# ikigai-name-console: http://127.0.0.1:1072/ (this machine only; there is no sign-in yet)
+```
+
+⚠ **There is no sign-in yet.** Whoever reaches the door is taken for the operator, so it refuses
+to listen on any address but this machine's own.
+
+## What it does
+
+- **Domains.** Add one, see the DNS record it needs, and see whether that record is there.
+- **Names.** Add a name, point it somewhere else, retire it with a reason. A retired name answers
+  410 and is never given out again.
+- **A trial first.** Every change opens a page that says what happens now and what would happen
+  after, before anything is written.
+- **History and undo.** Every change is kept: who, when, before and after. An undo is a new
+  change. Undoing the change that added a name retires it, because someone may have used it.
+- **Open pages stay current.** A change made by a program, by another person or by hand in the
+  file shows on every open page.
+
+## The API
+
+The API is the same resources the pages show. A browser gets a page; a program gets JSON.
+`?description` on any address answers its OpenAPI description.
+
+| address | methods | what it is |
+|---|---|---|
+| `/domain` | GET, POST | your domains; POST adds one |
+| `/domain/name/{host}` | GET, PUT | one domain; PUT its `state` (the operator's) |
+| `/domain/name/{host}/name` | GET | its names; `?q=` filters |
+| `/domain/name/{host}/namespace/prefix/{prefix}/name/{name}` | GET, PUT, DELETE | one name; `%2F` between the parts of a longer one |
+| `/domain/name/{host}/change` | GET, POST | the history; POST makes one change, or a list that is made whole or not at all |
+| `/domain/name/{host}/change/id/{id}` | GET | one change |
+| `/domain/name/{host}/trial` | GET | what a change would do; writes nothing |
+| `/domain/name/{host}/resolution` | GET | what the resolver answers for a name |
+| `/domain/name/{host}/setup` | GET | what is done and what is missing |
+| `/domain/name/{host}/export` | GET | the registry and the whole history |
+
+```sh
+N=http://127.0.0.1:1072/domain/name/id.example.org
+curl "$N/trial?name=id/ann&target=https://example.org/ann"
+curl -X PUT -H 'content-type: application/json' \
+  -d '{"target": "https://example.org/ann"}' "$N/namespace/prefix/id/name/ann"
+curl -X POST -H 'content-type: application/json' -d '{"undo": 1}' "$N/change"
+```
+
+- **Repeating a write is harmless.** It answers 200 and records nothing.
+- **Two people at once.** Send the `version` you read, or `If-Match` with the `ETag`. If the name
+  changed since, the answer is 409 for `version` and 412 for `If-Match`, and nothing is written.
+- **Refusals name the field** and say what to send.
+- **A domain that is not yours** answers exactly what a domain nobody added answers: 404.
+
+## Where it keeps things
+
+```text
+DIR/domain/{host}/registry.json     what the resolver serves
+DIR/console/{host}/domain.json      the domain's state
+DIR/console/{host}/change.jsonl     its history, one change a line
+```
+
+Point the resolver at a domain with `--tenant {host}=DIR/domain/{host}`. The registry is the
+resolver's own format, so a domain set up by hand appears in the console, and entries the console
+does not manage (a hosted vocabulary, rewrite rules) are shown and left alone.
+
+A resolver started with `--cache-files` reads a changed registry only after a restart.
+
+A write puts the new registry beside the old one, records the change, then renames. After a crash
+the folder holds the old registry, or the new one with its record. One console holds a folder at a
+time.
+
+## Who may do what
+
+| grant | allows |
+|---|---|
+| `urn:cap:name:domain:read:{host}` | see one domain |
+| `urn:cap:name:domain:write:{host}` | change its names |
+| `urn:cap:name:domain:add` | add a domain |
+| `urn:cap:name:domain:operate` | say that the resolver serves it |
+| `urn:cap:name:console:address` | ask DNS where a domain points |
+
+The local operator holds the first two for each domain by name, never for all of them at once, so
+the rules a signed-in owner will meet are the ones in use now.
+
+## A look of your own
+
+`--look DIR` gives the console a name, colors, a stylesheet and pictures: see
+[`src/look.rs`](src/look.rs). A palette that is hard to read is refused at the start.
+
+## Not here yet
+
+Sign-in and roles, proof that a domain is yours beyond its DNS address, signed requests from
+programs, counts of use, and changing a resolver's domains without a restart. A domain of more
+than about a thousand names is slow to load.
+
+What people read here, and how it is checked: [ACCESSIBILITY.md](ACCESSIBILITY.md).

@@ -1,3 +1,8 @@
+[workspace]
+# The console (ledger #3043): pages and an API for changing where names point. A separate program,
+# so the resolver keeps its read-only authority and answers whether or not the console runs.
+members = ["console"]
+
 [package]
 name = "ikigai-name"
 version = "0.10.1"

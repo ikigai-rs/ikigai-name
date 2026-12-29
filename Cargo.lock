@@ -1581,6 +1581,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "ikigai-name-console"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "ikigai-conformance",
+ "ikigai-core",
+ "ikigai-fn",
+ "ikigai-name",
+ "ikigai-ui",
+ "ikigai-vocab",
+ "ikigai-web",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "ikigai-rdf"
 version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

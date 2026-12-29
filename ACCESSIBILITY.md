@@ -14,6 +14,9 @@ claim. Adapted from the [ACCESSIBILITY.md template](https://github.com/mgifford/
 | Report a barrier | [a GitHub issue](https://github.com/ikigai-rs/ikigai-name/issues/new?labels=accessibility) with the `accessibility` label; anything security-sensitive through [private vulnerability reporting](https://github.com/ikigai-rs/ikigai-name/security/advisories/new) |
 | Last reviewed | 2026-11-12 |
 
+The names console is a program of its own and has its own statement:
+[console/ACCESSIBILITY.md](console/ACCESSIBILITY.md).
+
 ## What it emits that people read
 
 - **The documentation page** (`src/docs.rs`, `urn:name:docs`, and `urn:name:document` with

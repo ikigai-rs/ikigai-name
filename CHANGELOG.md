@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- A console for the owner of a domain of names, in [`console/`](console/README.md): pages and an
+  API over the registry file the resolver serves, with a history, a trial of each change, and
+  undo. It is a separate, unpublished crate (`ikigai-name-console`), it opens only on this
+  machine until it has sign-in, and nothing in this crate changes.
+
 ## 0.10.1
 
 - Moved the `git` feature's outbound HTTPS client to reqwest 0.13 (ledger #4712),

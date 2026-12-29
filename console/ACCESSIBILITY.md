@@ -1,0 +1,54 @@
+# Accessibility of the names console
+
+What the console writes that people read, the rules it follows, how it is checked, and how to
+report a barrier. It is not a conformance claim.
+
+| Field | Value |
+|---|---|
+| Target | WCAG 2.2 Level AA |
+| Status | Evaluation in progress. No conformance claim. |
+| Owner | the maintainers of this repository |
+| Report a barrier | [a GitHub issue](https://github.com/ikigai-rs/ikigai-name/issues/new?labels=accessibility) with the `accessibility` label |
+| Last reviewed | 2026-12-29 |
+
+## What people read
+
+- **Pages**: domains, one domain, one name, a trial, trying a name, the history, one change, the
+  setup, and the error page.
+- **Refusals**: a form refused at its trial comes back filled in, with the reason at the field and
+  above the form.
+- **Terminal text**: the start line, the usage, and why it did not start.
+
+## The rules
+
+- Every page works without script and without a pointer. Script updates a page in place.
+- One `h1`, landmarks with their own names, a skip link, and tables with header cells.
+- State is said in words, never by color alone.
+- Colors are ikigai-ui's fifteen tokens. A look whose text or control borders fall below the WCAG
+  contrast floor is refused at the start. Light, dark and high contrast.
+- Pages wrap at 375 CSS pixels and never scroll sideways.
+- Pictures are decoration and have empty alternative text.
+
+## How it is checked
+
+| Check | Result | Evidence |
+|---|---|---|
+| axe-core, every page, light | Pass | `console/tests/browser/console.mjs`, axe-core 4.13.0, Playwright 1.64.0, Chromium, 2026-12-29 |
+| axe-core, one domain, dark and high contrast | Pass | the same run |
+| No sideways scroll at 375 px, in a wide font | Pass | the same run, six pages |
+| Add a domain and change a name with script off | Pass | the same run |
+| An open page shows another writer's change | Pass | the same run; `tests/console.rs` |
+| Palettes meet the contrast floor | Pass | ikigai-ui's palette check at the start; `tests/console.rs` |
+| Typed text is never read as markup | Pass | `tests/console.rs` |
+| Keyboard only, every task | Blocked | no person has done it yet |
+| VoiceOver, NVDA, Orca | Blocked | no person has used a screen reader on it yet |
+| 200% text and 400% zoom | Blocked | no person has done it yet |
+
+**No screen reader has been used on these pages.**
+
+## Known limitations
+
+- An open page that updates itself does not say so aloud, on purpose: it would interrupt.
+- `--look` can replace the stylesheet. The contrast check covers its palettes, not colors its
+  stylesheet sets by itself.
+- A change shows its time in UTC only.
