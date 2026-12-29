@@ -29,14 +29,14 @@ The API is the same resources the pages show. A browser gets a page; a program g
 
 | address | methods | what it is |
 |---|---|---|
-| `/domain` | GET, POST | your domains; POST adds one |
+| `/domain` | GET, POST | your domains, by name; POST adds one |
 | `/domain/name/{host}` | GET, PUT | one domain; PUT its `state` (the operator's) |
-| `/domain/name/{host}/name` | GET | its names; `?q=` filters |
-| `/domain/name/{host}/namespace/prefix/{prefix}/name/{name}` | GET, PUT, DELETE | one name; `%2F` between the parts of a longer one |
-| `/domain/name/{host}/change` | GET, POST | the history; POST makes one change, or a list that is made whole or not at all |
+| `/domain/name/{host}/name` | GET | its names, in order; `?q=` filters |
+| `/domain/name/{host}/namespace/prefix/{prefix}/name/{name}` | GET, PUT, DELETE | one name; DELETE takes its reason as `?reason=` |
+| `/domain/name/{host}/change` | GET, POST | the history, newest first, `?name=` for one name; POST makes one change, or a list that is made whole or not at all |
 | `/domain/name/{host}/change/id/{id}` | GET | one change |
 | `/domain/name/{host}/trial` | GET | what a change would do; writes nothing |
-| `/domain/name/{host}/resolution` | GET | what the resolver answers for a name |
+| `/domain/name/{host}/resolution` | GET | what the resolver answers for a name once the domain is live |
 | `/domain/name/{host}/setup` | GET | what is done and what is missing |
 | `/domain/name/{host}/export` | GET | the registry and the whole history |
 
@@ -48,10 +48,16 @@ curl -X PUT -H 'content-type: application/json' \
 curl -X POST -H 'content-type: application/json' -d '{"undo": 1}' "$N/change"
 ```
 
-- **Repeating a write is harmless.** It answers 200 and records nothing.
-- **Two people at once.** Send the `version` you read, or `If-Match` with the `ETag`. If the name
-  changed since, the answer is 409 for `version` and 412 for `If-Match`, and nothing is written.
-- **Refusals name the field** and say what to send.
+- **Repeating a write is harmless.** It answers 200 and records nothing, with the same `version`
+  or without one.
+- **Two people at once.** Send the `version` you read, or `new` for a name that is not there yet.
+  If the name changed since, the answer is 409 and nothing is written. `If-Match` and
+  `If-None-Match` are refused: the web library checks them before the write and not with it, so
+  two writers could both pass.
+- **Lists come a page at a time.** 100 unless you send `limit` (1000 at most). `next` is the
+  address of the rest, and null at the end.
+- **Refusals name the field** and say what to send. A body with a field nobody reads is refused.
+- **A name has two parts**, such as `id/ann`, because that is what the resolver's server answers.
 - **A domain that is not yours** answers exactly what a domain nobody added answers: 404.
 
 ## Where it keeps things
@@ -68,9 +74,13 @@ does not manage (a hosted vocabulary, rewrite rules) are shown and left alone.
 
 A resolver started with `--cache-files` reads a changed registry only after a restart.
 
-A write puts the new registry beside the old one, records the change, then renames. After a crash
-the folder holds the old registry, or the new one with its record. One console holds a folder at a
-time.
+A write puts the new registry beside the old one, records the change, then renames. The changes of
+one request are recorded together or not at all. After a crash or a full disk the folder holds the
+old registry, or the new one with its record. One console holds a folder at a time.
+
+**You may edit a registry by hand while the console runs.** Open pages show the edit. The name gets
+a new version, so nobody writes over it without having seen it, and the next change to that name
+keeps what you wrote as its "before". The history does not say who edited the file, or when.
 
 ## Who may do what
 
@@ -93,7 +103,8 @@ the rules a signed-in owner will meet are the ones in use now.
 ## Not here yet
 
 Sign-in and roles, proof that a domain is yours beyond its DNS address, signed requests from
-programs, counts of use, and changing a resolver's domains without a restart. A domain of more
-than about a thousand names is slow to load.
+programs, counts of use, removing a domain, and changing a resolver's domains without a restart.
+A change to a domain of some thousands of names is slow, because the whole registry is checked.
+`?description` gives a write as POST where the address takes PUT, and does not list the 409.
 
 What people read here, and how it is checked: [ACCESSIBILITY.md](ACCESSIBILITY.md).

@@ -93,6 +93,31 @@ fn admit(port: u16) -> AdmitFn {
                 reason: "this console answers only at its own address on this machine".into(),
             });
         }
+        // What a DELETE carries has no meaning in HTTP and would be dropped unread, so it is
+        // refused rather than retire a name for another reason than the one sent.
+        let carries = |name: &str| {
+            req.headers
+                .iter()
+                .any(|(k, v)| k == name && v.trim() != "0")
+        };
+        if req.method == "DELETE" && (carries("content-length") || carries("transfer-encoding")) {
+            return Some(Refusal {
+                status: 400,
+                reason: "a DELETE says why in its address, as ?reason=, and has no body".into(),
+            });
+        }
+        // The web library compares these before the write and not with it, so two writers may both
+        // be told they were first (ikigai-web 0.7.0). `version` is checked with the write.
+        let writes = !matches!(req.method.as_str(), "GET" | "HEAD" | "OPTIONS");
+        if writes && (req.header("if-match").is_some() || req.header("if-none-match").is_some()) {
+            return Some(Refusal {
+                status: 400,
+                reason: "send the version you read as `version`, or `new` for a name that is not \
+                         there yet, and not If-Match or If-None-Match: this console checks \
+                         version together with the write"
+                    .into(),
+            });
+        }
         origins.check(req)
     })
 }
@@ -118,6 +143,15 @@ pub fn operator(store: Arc<Store>, person: &str) -> CapFn {
     })
 }
 
+/// A refusal's own sentence, without the kind of error a program is told before it.
+fn plain(message: &str) -> &str {
+    let rest = message.strip_prefix("conflict: ").unwrap_or(message);
+    match rest.strip_prefix("invalid argument ") {
+        Some(named) => named.split_once(": ").map_or(rest, |(_, said)| said),
+        None => rest,
+    }
+}
+
 fn error_page(name: String) -> ErrorPageFn {
     Arc::new(move |_: &HttpRequest, view: &ErrorView<'_>| {
         if !view.navigation {
@@ -130,6 +164,10 @@ fn error_page(name: String) -> ErrorPageFn {
             ),
             403 | 401 => ("Not allowed", "You may not do that."),
             409 | 412 => ("That changed", "Go back, look again, and try once more."),
+            500.. => (
+                "Something is broken",
+                "It is not your doing. Try again in a while.",
+            ),
             _ => ("That did not work", "Nothing was changed."),
         };
         let help = match help {
@@ -137,15 +175,22 @@ fn error_page(name: String) -> ErrorPageFn {
             help => format!("<p>{}</p>\n", html_text(help)),
         };
         let message = match view.status {
-            404 => "There is no such page, or it is not yours to see.",
-            _ => view.message.trim(),
+            // What is wrong is for the log, where it is said in full, and not for the reader.
+            404 | 500.. => "",
+            _ => plain(view.message.trim()),
         };
         Some(
             include_str!("../assets/error.html")
                 .replace("{name}", &html_text(&name))
                 .replace("{title}", &html_text(title))
                 .replace("{status}", &attr(&view.status.to_string()))
-                .replace("{message}", &html_text(message))
+                .replace(
+                    "{message}",
+                    &match message {
+                        "" => String::new(),
+                        said => format!("<p>{}</p>\n", html_text(said)),
+                    },
+                )
                 .replace("{help}", &help),
         )
     })

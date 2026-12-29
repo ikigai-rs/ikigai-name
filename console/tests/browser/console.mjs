@@ -32,7 +32,7 @@ await p.click("text=Check it"); await p.waitForLoadState();
 ok(p.url().includes("/trial?"), "checking a change opens a page of its own: " + p.url());
 await shot("trial"); await audit(p, "trial");
 await p.click("text=Make the change"); await p.waitForSelector("text=Saved.");
-await shot("saved"); ok(true, "saved in place");
+await shot("saved"); await audit(p, "saved in place");
 await p.click("text=Open id/book"); await p.waitForLoadState(); await shot("name"); await audit(p, "name");
 // live: another writer changes the name while the page is open
 const seen = p.waitForSelector("text=https://example.org/books/2", { timeout: 8000 });
@@ -40,6 +40,14 @@ await p.waitForTimeout(800);
 const put = await fetch(B + D + "/namespace/prefix/id/name/book", { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ target: "https://example.org/books/2" }) });
 ok(put.status === 200, "PUT answers " + put.status);
 ok(await seen.then(() => true, () => false), "an open page shows another writer's change");
+// a page made before another writer's change is refused in plain words
+await p.goto(B + D + "/trial?name=id/book&target=https://example.org/books/3");
+await fetch(B + D + "/namespace/prefix/id/name/book", { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ target: "https://example.org/books/4" }) });
+await p.click("text=Make the change");
+await p.waitForSelector("p.ui-note:has-text('has changed since')");
+const said = [(await p.textContent("main p.ui-note")).trim(), (await p.textContent("#status")).trim()];
+ok(said[0].startsWith("id/book has changed") && !said[1].includes("conflict"), "a late save says why: " + said.join(" / "));
+await shot("late"); await audit(p, "a late save");
 await p.goto(B + D + "/change"); await shot("history"); await audit(p, "history");
 await p.click("main tbody tr:nth-child(2) a"); await p.waitForLoadState(); await shot("change"); await audit(p, "change");
 await p.click("text=Check the undo"); await p.waitForLoadState(); await audit(p, "undo");

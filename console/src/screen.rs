@@ -48,6 +48,14 @@ fn link(label: &str, href: &str) -> Node {
     node("link", &[("label", label), ("href", href)], vec![])
 }
 
+/// A link, or only its words when there is nowhere to go.
+fn linked(label: &str, href: Option<&str>) -> Node {
+    match href.filter(|h| !h.is_empty()) {
+        Some(href) => link(label, href),
+        None => text(label),
+    }
+}
+
 fn field(name: &str, label: &str, input: &str, value: &str, about: &str, error: &str) -> Node {
     let given = [
         ("name", name),
@@ -190,23 +198,60 @@ fn count(n: u64, one: &str) -> String {
 /// An answer in words, as a table's cells say it.
 fn answer(v: &Value) -> String {
     match s(v, "state") {
-        "live" => format!("{} to {}", v["status"], s(v, "target")),
-        "retired" => format!("410 Gone: {}", s(v, "reason")),
+        "live" => format!("Goes to {}{}", s(v, "target"), manner(v)),
+        "retired" => format!("Retired: {}", s(v, "reason")),
         "managed" => format!("Set up in the registry file ({})", s(v, "how")),
-        _ => "Nothing: 404 Not Found".into(),
+        _ => "Nothing".into(),
+    }
+}
+
+/// How a name sends people on, when it is not the usual way.
+fn manner(v: &Value) -> String {
+    match v["status"].as_u64() {
+        Some(code) if code != u64::from(DEFAULT_STATUS) => format!(" (answers {code})"),
+        _ => String::new(),
     }
 }
 
 /// What a change did, in words.
-fn did(c: &Value) -> &'static str {
-    if c.get("undoes").is_some_and(|u| !u.is_null()) {
-        return "Undone";
+fn did(c: &Value) -> String {
+    if let Some(undone) = c["undoes"].as_u64() {
+        return format!("Undid change {undone}");
     }
-    match (s(&c["before"], "state"), s(&c["after"], "state")) {
+    let (before, after) = (&c["before"], &c["after"]);
+    match (s(before, "state"), s(after, "state")) {
         ("", _) => "Added",
         (_, "retired") => "Retired",
+        _ if s(before, "target") == s(after, "target") => "Answers another way",
         _ => "Pointed elsewhere",
     }
+    .into()
+}
+
+/// What a page is asked: `q=brian&after=id%2Fann`.
+fn asked(arg: &str) -> Result<Vec<(String, String)>, Error> {
+    ikigai_fn::html::form_pairs(arg).map_err(|e| Error::InvalidArgument {
+        name: "content".into(),
+        detail: e.to_string(),
+    })
+}
+
+fn pick<'a>(pairs: &'a [(String, String)], key: &str) -> &'a str {
+    pairs
+        .iter()
+        .find(|(k, _)| k == key)
+        .map_or("", |(_, v)| v.as_str())
+}
+
+/// The way to the rest of a list, on this console's own page of it.
+fn more(list: &Value, page: &str, label: &str) -> Option<Node> {
+    let (_, rest) = s(list, "next").split_once('?')?;
+    // The page has its own length, so only where to go on from is kept.
+    let kept: Vec<&str> = rest
+        .split('&')
+        .filter(|p| !p.starts_with("limit="))
+        .collect();
+    Some(link(label, &format!("{page}?{}", kept.join("&"))))
 }
 
 // ---- reading ----------------------------------------------------------------------------
@@ -240,7 +285,7 @@ fn name_iri(host: &str, name: &str) -> String {
 fn refusal(e: Error) -> Result<(String, String), Error> {
     match e {
         Error::InvalidArgument { name, detail } => Ok((name.to_string(), detail)),
-        Error::Conflict(sentence) => Ok(("name".into(), sentence)),
+        Error::Conflict(sentence) | Error::NotFound(sentence) => Ok(("name".into(), sentence)),
         other => Err(other),
     }
 }
@@ -251,7 +296,7 @@ async fn screen(inv: &Invocation<'_>, view: &View) -> Result<Node, Error> {
     let host = view.host.as_str();
     let arg = view.arg.as_str();
     match view.kind.as_str() {
-        "domains-list" => domains(inv).await,
+        "domains-list" => domains(inv, arg).await,
         "add" => Ok(add("", "")),
         "head" => {
             get(inv, &of(host, ""), &[]).await?;
@@ -283,7 +328,7 @@ async fn screen(inv: &Invocation<'_>, view: &View) -> Result<Node, Error> {
             get(inv, &of(host, ""), &[]).await?;
             Ok(page(host, vec![nav(host), heading(1, "History")]))
         }
-        "changes" => changes(inv, host).await,
+        "changes" => changes(inv, host, arg).await,
         "change" => change(inv, host, arg).await,
         "setup" => setup(inv, host).await,
         "saved" => saved(inv, host, arg).await,
@@ -331,11 +376,22 @@ fn add(value: &str, error: &str) -> Node {
     )
 }
 
-async fn domains(inv: &Invocation<'_>) -> Result<Node, Error> {
-    let all = get(inv, DOMAIN, &[]).await?;
+async fn domains(inv: &Invocation<'_>, after: &str) -> Result<Node, Error> {
+    let all = get(inv, DOMAIN, &[("after", after)]).await?;
     let rows: Vec<Node> = list(&all, "domain")
         .iter()
         .map(|d| {
+            if !s(d, "problem").is_empty() {
+                return row(
+                    "row",
+                    vec![
+                        text(s(d, "name")),
+                        text("Cannot be read"),
+                        text("Unknown"),
+                        text("Unknown"),
+                    ],
+                );
+            }
             row(
                 "row",
                 vec![
@@ -351,7 +407,7 @@ async fn domains(inv: &Invocation<'_>) -> Result<Node, Error> {
         })
         .collect();
     let mut said = vec![heading(1, "Domains")];
-    if rows.is_empty() {
+    if rows.is_empty() && after.is_empty() {
         said.push(node(
             "image",
             &[("src", "/look/empty"), ("alt", "No domains yet")],
@@ -367,21 +423,24 @@ async fn domains(inv: &Invocation<'_>) -> Result<Node, Error> {
             &["Domain", "State", "Names", "Last change"],
             rows,
         ));
+        said.extend(more(&all, "/domain", "More domains"));
     }
     Ok(page("Domains", said))
 }
 
 fn state_word(state: &str) -> &'static str {
     match state {
-        "live" => "Live",
+        "live" => "Switched on",
         "suspended" => "Suspended",
         _ => "Waiting for setup",
     }
 }
 
-async fn names(inv: &Invocation<'_>, host: &str, q: &str) -> Result<Node, Error> {
+async fn names(inv: &Invocation<'_>, host: &str, arg: &str) -> Result<Node, Error> {
+    let pairs = asked(arg)?;
+    let (q, after) = (pick(&pairs, "q"), pick(&pairs, "after"));
     let d = get(inv, &of(host, ""), &[]).await?;
-    let found = get(inv, &of(host, ":name"), &[("q", q)]).await?;
+    let found = get(inv, &of(host, ":name"), &[("q", q), ("after", after)]).await?;
     let total = d["names"].as_u64().unwrap_or(0) + d["retired"].as_u64().unwrap_or(0);
     let mut line = format!(
         "{}. {}",
@@ -393,11 +452,11 @@ async fn names(inv: &Invocation<'_>, host: &str, q: &str) -> Result<Node, Error>
     }
     line.push('.');
     let mut said = vec![text(&line)];
-    if s(&d, "state") == "waiting" {
-        said.push(link(
-            "Finish the setup, so these names answer",
-            &format!("{}/setup", domain_href(host)),
-        ));
+    let setup = format!("{}/setup", domain_href(host));
+    match s(&d, "state") {
+        "waiting" => said.push(link("Finish the setup, so these names answer", &setup)),
+        "live" => said.push(link("Check that its DNS points here", &setup)),
+        _ => {}
     }
     said.push(heading(2, "Names"));
     if total > 5 {
@@ -414,20 +473,19 @@ async fn names(inv: &Invocation<'_>, host: &str, q: &str) -> Result<Node, Error>
     let rows: Vec<Node> = list(&found, "name")
         .iter()
         .map(|n| {
-            let retired = s(n, "state") == "retired";
             row(
                 "row",
                 vec![
-                    link(s(n, "name"), s(n, "href")),
+                    linked(s(n, "name"), n["href"].as_str()),
                     text(&match s(n, "state") {
-                        "live" => s(n, "target").to_string(),
-                        "retired" => format!("Retired: {}", s(n, "reason")),
+                        "live" => format!("{}{}", s(n, "target"), manner(n)),
+                        "retired" => s(n, "reason").to_string(),
                         _ => answer(n),
                     }),
-                    text(&match n["status"].as_u64() {
-                        Some(code) => code.to_string(),
-                        None if retired => "410".into(),
-                        None => "Other".into(),
+                    text(match s(n, "state") {
+                        "live" => "In use",
+                        "retired" => "Retired",
+                        _ => "Not changed here",
                     }),
                 ],
             )
@@ -445,7 +503,12 @@ async fn names(inv: &Invocation<'_>, host: &str, q: &str) -> Result<Node, Error>
         } else {
             format!("Names holding \u{201c}{q}\u{201d}")
         };
-        said.push(table(&caption, &["Name", "Points at", "Answers"], rows));
+        said.push(table(
+            &caption,
+            &["Name", "Points at, or why not", "State"],
+            rows,
+        ));
+        said.extend(more(&found, &domain_href(host), "More names"));
     }
     Ok(page("Names", said))
 }
@@ -477,7 +540,7 @@ fn point_form(host: &str, asked: &Asked, label: &str, fixed: &str) -> Node {
             "Name",
             "text",
             &asked.name,
-            &format!("Two parts or more, such as id/brian. It will be https://{host}/ plus this."),
+            &format!("Two parts, such as id/brian. It will be https://{host}/ plus this."),
             asked.error("name"),
         ));
     } else {
@@ -507,14 +570,22 @@ fn point_form(host: &str, asked: &Asked, label: &str, fixed: &str) -> Node {
 
 async fn name_now(inv: &Invocation<'_>, host: &str, name: &str) -> Result<Node, Error> {
     let n = get(inv, &name_iri(host, name), &[]).await?;
-    let all = get(inv, &of(host, ":change"), &[]).await?;
+    let past = [("name", name), ("limit", "20")];
+    let past = get(inv, &of(host, ":change"), &past).await?;
     let mut facts = vec![
         row(
             "row",
             vec![text("Address"), link(s(&n, "address"), s(&n, "address"))],
         ),
-        row("row", vec![text("Answers"), text(&answer(&n))]),
+        row("row", vec![text("Now"), text(&answer(&n))]),
     ];
+    if let Some(code) = n["status"]
+        .as_u64()
+        .or((s(&n, "state") == "retired").then_some(410))
+    {
+        let code = code.to_string();
+        facts.push(row("row", vec![text("HTTP status"), text(&code)]));
+    }
     if !s(&n, "changed").is_empty() {
         facts.push(row(
             "row",
@@ -522,17 +593,15 @@ async fn name_now(inv: &Invocation<'_>, host: &str, name: &str) -> Result<Node, 
         ));
     }
     let mut said = vec![table("Now", &[], facts)];
-    let past: Vec<Node> = list(&all, "change")
-        .iter()
-        .filter(|c| s(c, "name") == name)
-        .map(change_row)
-        .collect();
-    if !past.is_empty() {
+    let rows: Vec<Node> = list(&past, "change").iter().map(change_row).collect();
+    if !rows.is_empty() {
         said.push(table(
             "Its history",
-            &["When", "What", "Now answers", "By"],
-            past,
+            &["When", "What", "After that", "By"],
+            rows,
         ));
+        let whole = format!("{}/change", domain_href(host));
+        said.extend(more(&past, &whole, "Earlier changes to it"));
     }
     Ok(page("Now and before", said))
 }
@@ -599,17 +668,11 @@ fn retire_form(host: &str, name: &str, reason: &str, error: &str) -> Node {
     )
 }
 
-async fn trial(inv: &Invocation<'_>, host: &str, asked: &str) -> Result<Node, Error> {
-    let pairs = ikigai_fn::html::form_pairs(asked).map_err(|e| Error::InvalidArgument {
-        name: "content".into(),
-        detail: e.to_string(),
-    })?;
-    let given = |key: &str| {
-        pairs
-            .iter()
-            .find(|(k, _)| k == key)
-            .map_or("", |(_, v)| v.as_str())
-    };
+async fn trial(inv: &Invocation<'_>, host: &str, arg: &str) -> Result<Node, Error> {
+    // A domain that is not here is not a problem with the change.
+    let d = get(inv, &of(host, ""), &[]).await?;
+    let pairs = asked(arg)?;
+    let given = |key: &str| pick(&pairs, key);
     let args: Vec<(&str, &str)> = pairs
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))
@@ -645,7 +708,7 @@ async fn trial(inv: &Invocation<'_>, host: &str, asked: &str) -> Result<Node, Er
             "{name} already does that: {}.",
             answer(&plan["after"])
         )));
-        said.push(link("Back to the name", &name_href(host, name)));
+        said.push(link("Back to the name", s(&plan, "href")));
         return Ok(page("Nothing to change", said));
     }
     said.push(heading(1, "Check the change"));
@@ -665,7 +728,7 @@ async fn trial(inv: &Invocation<'_>, host: &str, asked: &str) -> Result<Node, Er
     if !notes.is_empty() {
         said.push(node("list", &[("label", "Good to know")], notes));
     }
-    if get(inv, &of(host, ""), &[]).await?["may"]["change"] == true {
+    if d["may"]["change"] == true {
         said.push(heading(2, "Go ahead?"));
         let mut parts: Vec<Node> = ["name", "target", "status", "reason", "undo"]
             .into_iter()
@@ -703,7 +766,15 @@ async fn try_name(inv: &Invocation<'_>, host: &str, name: &str) -> Result<Node, 
     let mut said = vec![nav(host), heading(1, "Try a name")];
     if !name.is_empty() {
         let found = get(inv, &of(host, ":resolution"), &[("name", name)]).await?;
-        let mut facts = vec![row("row", vec![text("Answers"), text(&answer(&found))])];
+        let says = match s(&found, "why") {
+            "private" => "Nothing: its entry is private".to_string(),
+            "broken" => "An error: its address cannot be used as it is written".into(),
+            "elsewhere" => "It depends: its entry is set up in the registry file, and only the \
+                            resolver can say"
+                .into(),
+            _ => answer(&found),
+        };
+        let mut facts = vec![row("row", vec![text("Answer"), text(&says)])];
         if !s(&found, "by").is_empty() && s(&found, "by") != s(&found, "name") {
             facts.push(row("row", vec![text("Because of"), text(s(&found, "by"))]));
         }
@@ -712,6 +783,15 @@ async fn try_name(inv: &Invocation<'_>, host: &str, name: &str) -> Result<Node, 
             &[],
             facts,
         ));
+        if s(&found, "domain") != "live" {
+            said.push(text(&format!(
+                "{}. Nobody gets this answer until it is switched on.",
+                match s(&found, "domain") {
+                    "suspended" => format!("{host} is suspended"),
+                    _ => format!("{host} is waiting for setup"),
+                }
+            )));
+        }
     }
     said.push(heading(
         2,
@@ -745,7 +825,7 @@ fn change_row(c: &Value) -> Node {
         "row",
         vec![
             link(&when(s(c, "at")), s(c, "href")),
-            text(did(c)),
+            text(&did(c)),
             text(&answer(&c["after"])),
             text(who(s(c, "by"))),
         ],
@@ -756,8 +836,14 @@ fn who(by: &str) -> &str {
     by.rsplit(':').next().unwrap_or(by)
 }
 
-async fn changes(inv: &Invocation<'_>, host: &str) -> Result<Node, Error> {
-    let all = get(inv, &of(host, ":change"), &[]).await?;
+async fn changes(inv: &Invocation<'_>, host: &str, arg: &str) -> Result<Node, Error> {
+    let pairs = asked(arg)?;
+    let (name, before) = (pick(&pairs, "name"), pick(&pairs, "before"));
+    let mut args = vec![("name", name)];
+    if !before.is_empty() {
+        args.push(("before", before));
+    }
+    let all = get(inv, &of(host, ":change"), &args).await?;
     let rows: Vec<Node> = list(&all, "change")
         .iter()
         .map(|c| {
@@ -766,17 +852,28 @@ async fn changes(inv: &Invocation<'_>, host: &str) -> Result<Node, Error> {
                 vec![
                     link(&when(s(c, "at")), s(c, "href")),
                     text(s(c, "name")),
-                    text(did(c)),
+                    text(&did(c)),
                     text(who(s(c, "by"))),
                 ],
             )
         })
         .collect();
-    let mut said = vec![if rows.is_empty() {
+    let at = format!("{}/change", domain_href(host));
+    let mut said = vec![if !rows.is_empty() {
+        let caption = match name {
+            "" => "Newest first".to_string(),
+            name => format!("Changes to {name}, newest first"),
+        };
+        table(&caption, &["When", "Name", "What", "By"], rows)
+    } else if before.is_empty() && name.is_empty() {
         text("No changes yet. Each one you make is kept here, with a way to undo it.")
     } else {
-        table("Newest first", &["When", "Name", "What", "By"], rows)
+        text("No changes here.")
     }];
+    said.extend(more(&all, &at, "Earlier changes"));
+    if !before.is_empty() || !name.is_empty() {
+        said.push(link("The newest changes to every name", &at));
+    }
     said.push(link(
         "Take a copy of everything (JSON)",
         &format!("{}/export", domain_href(host)),
@@ -791,7 +888,7 @@ async fn change(inv: &Invocation<'_>, host: &str, id: &str) -> Result<Node, Erro
     let mut facts = vec![
         row(
             "row",
-            vec![text("Name"), link(name, &name_href(host, name))],
+            vec![text("Name"), linked(name, name_href(host, name).as_deref())],
         ),
         row("row", vec![text("Before"), text(&answer(&c["before"]))]),
         row("row", vec![text("After"), text(&answer(&c["after"]))]),
@@ -810,12 +907,12 @@ async fn change(inv: &Invocation<'_>, host: &str, id: &str) -> Result<Node, Erro
     let mut said = vec![
         nav(host),
         heading(1, &format!("Change {id}")),
-        table(did(&c), &[], facts),
+        table(&did(&c), &[], facts),
     ];
-    let all = get(inv, &of(host, ":change"), &[]).await?;
+    let newest = [("name", name), ("limit", "1")];
+    let all = get(inv, &of(host, ":change"), &newest).await?;
     let latest = list(&all, "change")
-        .iter()
-        .find(|x| s(x, "name") == name)
+        .first()
         .is_some_and(|x| x["id"] == c["id"]);
     if latest && d["may"]["change"] == true {
         said.push(heading(2, "Was it a mistake?"));
@@ -892,6 +989,13 @@ async fn setup(inv: &Invocation<'_>, host: &str) -> Result<Node, Error> {
             "Where you manage your domain's DNS, add one record. It can take a few minutes, \
              sometimes longer, before everyone sees it.",
         ));
+        if host.split('.').count() == 2 {
+            said.push(text(&format!(
+                "{host} looks like a whole domain, and most DNS services refuse this record \
+                 there. Use one they offer in its place (ALIAS, ANAME or flattening), or add a \
+                 subdomain such as id.{host} instead.",
+            )));
+        }
         said.push(table(
             "DNS record",
             &["Type", "Name", "Value"],
@@ -925,12 +1029,15 @@ async fn saved(inv: &Invocation<'_>, host: &str, id: &str) -> Result<Node, Error
     }
     let c = get(inv, &of(host, &format!(":change:id:{id}")), &[]).await?;
     let name = s(&c, "name");
-    let line = format!("Saved. {name} now answers {}.", answer(&c["after"]));
+    let line = format!(
+        "Saved. {name}: {}.",
+        answer(&c["after"]).trim_end_matches('.')
+    );
     Ok(page(
         "Saved",
         vec![
             node("status", &[("content", &line)], vec![]),
-            link(&format!("Open {name}"), &name_href(host, name)),
+            linked(&format!("Open {name}"), name_href(host, name).as_deref()),
         ],
     ))
 }

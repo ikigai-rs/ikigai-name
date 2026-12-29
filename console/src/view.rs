@@ -70,7 +70,7 @@ impl View {
 impl fmt::Display for View {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.kind)?;
-        if !self.host.is_empty() {
+        if !self.host.is_empty() || !self.arg.is_empty() {
             write!(f, "~{}", self.host)?;
         }
         if !self.arg.is_empty() {
@@ -91,6 +91,7 @@ mod tests {
     fn a_view_reads_back_as_it_was_written() {
         for view in [
             View::new("domains"),
+            View::new("domains").arg("id.example.org"),
             View::new("domain").host("id.example.org"),
             View::new("name").host("id.example.org").arg("id/brian"),
             View::new("trial")

@@ -15,7 +15,7 @@ use ikigai_core::{
 use ikigai_fn::html::{form_pairs, url_segment};
 use serde_json::{json, Value};
 
-use crate::store::{self, Answer, Change, Plan, Problem, Proposal, Row, State, Store};
+use crate::store::{self, Answer, Change, Plan, Problem, Proposal, Resolved, Row, State, Store};
 use crate::view::View;
 
 /// Every domain the caller may read, and where one is added.
@@ -107,15 +107,19 @@ pub fn domain_href(host: &str) -> String {
     format!("/domain/name/{host}")
 }
 
-/// A name's address in the API: `/domain/name/{host}/namespace/prefix/id/name/brian`.
-pub fn name_href(host: &str, name: &str) -> String {
-    let (prefix, rest) = name.split_once('/').unwrap_or((name, ""));
-    format!(
-        "{}/namespace/prefix/{}/name/{}",
-        domain_href(host),
-        url_segment(prefix),
-        url_segment(rest)
-    )
+/// A name's address in the API: `/domain/name/{host}/namespace/prefix/id/name/brian`. A registry
+/// set up by hand may hold a prefix that is not a name the console works with, such as a whole
+/// vocabulary's; that has none.
+pub fn name_href(host: &str, name: &str) -> Option<String> {
+    let (prefix, rest) = name.split_once('/')?;
+    (store::name(name, host).as_deref() == Ok(name)).then(|| {
+        format!(
+            "{}/namespace/prefix/{}/name/{}",
+            domain_href(host),
+            url_segment(prefix),
+            url_segment(rest)
+        )
+    })
 }
 
 /// A change's address.
@@ -160,6 +164,7 @@ fn change_json(host: &str, change: &Change) -> Value {
 pub(crate) fn plan_json(host: &str, plan: &Plan) -> Value {
     json!({
         "name": plan.name,
+        "href": name_href(host, &plan.name),
         "address": format!("https://{host}/{}", plan.name),
         "before": plan.before,
         "after": plan.after,
@@ -202,8 +207,8 @@ fn from_pairs(pairs: impl IntoIterator<Item = (String, String)>) -> Result<Propo
         }
         let number = |part: &'static str| Problem {
             part,
+            kind: store::Kind::Wrong,
             sentence: format!("{value} is not a number"),
-            conflict: false,
         };
         match key.as_str() {
             "name" => p.name = Some(value),
@@ -212,8 +217,14 @@ fn from_pairs(pairs: impl IntoIterator<Item = (String, String)>) -> Result<Propo
             "reason" => p.reason = Some(value),
             "undo" => p.undo = Some(value.parse().map_err(|_| number("undo"))?),
             "version" => p.version = Some(value),
-            // Anything else in a form (a button's own name) is not part of a change.
-            _ => {}
+            _ => {
+                return Err(Problem::wrong(
+                    "content",
+                    format!(
+                    "a change has no {key}; it has name, target, status, reason, undo and version"
+                ),
+                ))
+            }
         }
     }
     Ok(p)
@@ -268,6 +279,70 @@ fn proposal(value: Value) -> Result<Proposal, Error> {
     })
 }
 
+/// A domain and a state, as a body gives them; anything else in it is refused.
+fn domain_fields(body: Body) -> Result<(Option<String>, Option<String>), Error> {
+    let wrong = |detail: String| Error::InvalidArgument {
+        name: "content".into(),
+        detail,
+    };
+    let pairs: Vec<(String, String)> = match body {
+        Body::None => Vec::new(),
+        Body::Form(pairs) => pairs,
+        Body::Json(Value::Object(map)) => map
+            .into_iter()
+            .map(|(k, v)| match v {
+                Value::String(v) => Ok((k, v)),
+                _ => Err(wrong(format!("{k} is text"))),
+            })
+            .collect::<Result<_, _>>()?,
+        Body::Json(_) => {
+            return Err(wrong(
+                "send an object, such as {\"state\": \"live\"}".into(),
+            ))
+        }
+    };
+    let (mut host, mut state) = (None, None);
+    for (key, value) in pairs {
+        match key.as_str() {
+            "domain" => host = Some(value),
+            "state" => state = Some(value),
+            _ => {
+                return Err(wrong(format!(
+                    "a domain has no {key} to set; it has domain and state"
+                )))
+            }
+        }
+    }
+    Ok((host, state))
+}
+
+/// How many a list gives when it is not asked, and the most it gives.
+pub const PAGE: usize = 100;
+const MOST: usize = 1000;
+
+fn limit(inv: &Invocation<'_>) -> Result<usize, Error> {
+    match inv.optional_str("limit")? {
+        None => Ok(PAGE),
+        Some(n) => match n.trim().parse() {
+            Ok(n) if (1..=MOST).contains(&n) => Ok(n),
+            _ => Err(Error::InvalidArgument {
+                name: "limit".into(),
+                detail: format!("a list gives 1 to {MOST} at a time"),
+            }),
+        },
+    }
+}
+
+/// The address of what follows, with the question it continues.
+fn next_href(at: &str, asked: &[(&str, &str)]) -> String {
+    let asked: Vec<String> = asked
+        .iter()
+        .filter(|(_, v)| !v.is_empty())
+        .map(|(k, v)| format!("{k}={}", url_segment(v)))
+        .collect();
+    format!("{at}?{}", asked.join("&"))
+}
+
 fn stamped<'a>(inv: &'a Invocation<'_>) -> Result<(&'a str, &'a str), Error> {
     // The door states both on every write, off the connection.
     Ok((
@@ -296,6 +371,15 @@ fn arg(name: &str, class: &str, summary: &str) -> ArgSpec {
 
 fn host_arg() -> ArgSpec {
     arg("host", STRING, "the domain, such as id.example.org").binding()
+}
+
+fn limit_arg() -> ArgSpec {
+    arg(
+        "limit",
+        INTEGER,
+        "how many at most: 100 unless you say, and 1000 at most",
+    )
+    .optional()
 }
 
 fn theme_arg() -> ArgSpec {
@@ -327,9 +411,16 @@ fn provenance(action: ActionSpec) -> ActionSpec {
         .input(arg(
             "received",
             STRING,
-            "when, RFC 3339; the door states it",
+            "when, RFC 3339; the door states it, and refuses one sent",
         ))
-        .input(arg("principal", STRING, "who; the door states it").optional())
+        .input(
+            arg(
+                "principal",
+                STRING,
+                "who; the door states it, and refuses one sent",
+            )
+            .optional(),
+        )
 }
 
 fn content(action: ActionSpec, summary: &str) -> ActionSpec {
@@ -399,38 +490,13 @@ fn domains(store: Arc<Store>) -> AsyncFnEndpoint {
         Box::pin(async move {
             if inv.request.verb == Verb::Sink {
                 let (at, by) = stamped(inv)?;
-                let pairs = match body(inv)? {
-                    Body::Form(pairs) => pairs,
-                    Body::Json(Value::Object(map)) => map
-                        .into_iter()
-                        .filter_map(|(k, v)| Some((k, v.as_str()?.to_string())))
-                        .collect(),
-                    Body::Json(_) => {
-                        return Err(Error::InvalidArgument {
-                            name: "content".into(),
-                            detail: "send an object with a domain".into(),
-                        })
-                    }
-                    Body::None => Vec::new(),
-                };
-                let field = |name: &str| {
-                    pairs
-                        .iter()
-                        .find(|(k, _)| k == name)
-                        .map(|(_, v)| v.as_str())
-                };
-                let given = match inv.optional_str("domain")? {
-                    Some(d) => d,
-                    None => field("domain").unwrap_or_default(),
-                };
-                let host = store::host(given)?;
-                let word = match inv.optional_str("state")? {
-                    Some(s) => Some(s),
-                    None => field("state"),
-                };
+                let (host, word) = domain_fields(body(inv)?)?;
+                let given = inv.optional_str("domain")?.map(str::to_string).or(host);
+                let host = store::host(given.as_deref().unwrap_or_default())?;
+                let word = inv.optional_str("state")?.map(str::to_string).or(word);
                 let state = word
                     .map(|w| {
-                        State::parse(w).ok_or_else(|| Error::InvalidArgument {
+                        State::parse(&w).ok_or_else(|| Error::InvalidArgument {
                             name: "state".into(),
                             detail: "a domain is waiting, live or suspended".into(),
                         })
@@ -457,16 +523,34 @@ fn domains(store: Arc<Store>) -> AsyncFnEndpoint {
                 return answer_write(&answer);
             }
             if wants_page(inv)? {
-                return page(inv, &View::new("domains")).await;
+                let after = inv.optional_str("after")?.unwrap_or_default();
+                return page(inv, &View::new("domains").arg(after)).await;
             }
             inv.depends_on(DOMAIN);
+            let (after, limit) = (inv.optional_str("after")?.unwrap_or_default(), limit(inv)?);
+            let mut mine = store.hosts()?.into_iter().filter(|host| {
+                host.as_str() > after && inv.capability.satisfies(&format!("{CAP_READ}{host}"))
+            });
             let mut listed = Vec::new();
-            for host in store.hosts()? {
-                if inv.capability.satisfies(&format!("{CAP_READ}{host}")) {
-                    listed.push(domain_json(inv, &store, &host).await?);
-                }
+            for host in mine.by_ref().take(limit) {
+                listed.push(match domain_json(inv, &store, &host).await {
+                    Ok(domain) => domain,
+                    // One domain that cannot be read is said to be, and the others are shown.
+                    Err(e) => json!({
+                        "name": host,
+                        "problem": e.to_string(),
+                        "href": domain_href(&host),
+                    }),
+                });
             }
-            json_rep(&json!({ "domain": listed }))
+            let next = mine.next().and_then(|_| {
+                let last = listed.last()?["name"].as_str()?.to_string();
+                Some(next_href(
+                    "/domain",
+                    &[("after", &last), ("limit", &limit.to_string())],
+                ))
+            });
+            json_rep(&json!({ "domain": listed, "next": next }))
         })
     })
     .with_description(
@@ -476,7 +560,10 @@ fn domains(store: Arc<Store>) -> AsyncFnEndpoint {
             "The domains you may read. Send one to add it.",
         )
         .action(paged(
-            ActionSpec::new(Verb::Source).summary("the domains you may read"),
+            ActionSpec::new(Verb::Source)
+                .summary("the domains you may read, by name")
+                .input(arg("after", STRING, "only those after this one").optional())
+                .input(limit_arg()),
         ))
         .action(provenance(content(
             ActionSpec::new(Verb::Sink)
@@ -492,6 +579,21 @@ fn domains(store: Arc<Store>) -> AsyncFnEndpoint {
             "the same, as a form or a JSON object",
         ))),
     )
+}
+
+/// What a page is asked, as its view carries it: `q=brian&after=id%2Fann`.
+fn asked(inv: &Invocation<'_>, keys: &[&str]) -> Result<String, Error> {
+    let mut given = Vec::new();
+    for key in keys {
+        if let Some(value) = inv
+            .optional_str(key)?
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            given.push(format!("{key}={}", url_segment(value)));
+        }
+    }
+    Ok(given.join("&"))
 }
 
 fn domain(store: Arc<Store>) -> AsyncFnEndpoint {
@@ -510,24 +612,22 @@ fn domain(store: Arc<Store>) -> AsyncFnEndpoint {
                         )
                         .with_arg("received", ArgRef::Inline(at.into()))
                         .with_arg("principal", ArgRef::Inline(by.into()));
-                    if let Body::Json(value) = body(inv)? {
-                        if let Some(state) = value.get("state").and_then(Value::as_str) {
-                            request = request.with_arg("state", ArgRef::Inline(state.into()));
-                        }
+                    let (named, state) = domain_fields(body(inv)?)?;
+                    if named.is_some() {
+                        return Err(Error::InvalidArgument {
+                            name: "content".into(),
+                            detail: "the address already says which domain; send its state".into(),
+                        });
+                    }
+                    if let Some(state) = inv.optional_str("state")?.map(str::to_string).or(state) {
+                        request = request.with_arg("state", ArgRef::Inline(state.into()));
                     }
                     return inv.issue(request).await;
                 }
                 let host = readable(inv)?;
                 if wants_page(inv)? {
                     let view = View::new("domain").host(&host);
-                    return page(
-                        inv,
-                        &match inv.optional_str("q")?.map(str::trim) {
-                            Some(q) if !q.is_empty() => view.arg(q),
-                            _ => view,
-                        },
-                    )
-                    .await;
+                    return page(inv, &view.arg(&asked(inv, &["q", "after"])?)).await;
                 }
                 json_rep(&domain_json(inv, &store, &host).await?)
             })
@@ -539,14 +639,28 @@ fn domain(store: Arc<Store>) -> AsyncFnEndpoint {
             "A domain",
             "One domain: its state, and how many names it has.",
         )
-        .action(paged(read("the domain").input(
-            arg("q", STRING, "show only names holding this, on the page").optional(),
-        )))
+        .action(paged(
+            read("the domain")
+                .input(arg("q", STRING, "show only names holding this, on the page").optional())
+                .input(
+                    arg(
+                        "after",
+                        STRING,
+                        "show the names after this one, on the page",
+                    )
+                    .optional(),
+                ),
+        ))
         .action(provenance(content(
             ActionSpec::new(Verb::Sink)
                 .summary("add this domain, or put it in another state")
                 .requires(CAP_ADD)
                 .input(host_arg())
+                .input(
+                    arg("state", STRING, "for the operator: the state to put it in")
+                        .one_of(["waiting", "live", "suspended"])
+                        .optional(),
+                )
                 .output(JSON),
             "for the operator: {\"state\": \"live\"}",
         ))),
@@ -566,8 +680,9 @@ fn names(store: Arc<Store>) -> AsyncFnEndpoint {
                     .unwrap_or_default()
                     .trim()
                     .to_lowercase();
-                let rows: Vec<Value> = store
-                    .rows(&host)?
+                let (after, limit) = (inv.optional_str("after")?.unwrap_or_default(), limit(inv)?);
+                let all = store.rows(&host)?;
+                let mut found = all
                     .iter()
                     .filter(|r| {
                         let target = match &r.answer {
@@ -576,9 +691,20 @@ fn names(store: Arc<Store>) -> AsyncFnEndpoint {
                         };
                         q.is_empty() || r.name.to_lowercase().contains(&q) || target.contains(&q)
                     })
-                    .map(|r| row_json(&host, r))
-                    .collect();
-                json_rep(&json!({ "name": rows }))
+                    .filter(|r| r.name.as_str() > after);
+                let rows: Vec<&Row> = found.by_ref().take(limit).collect();
+                let next = found.next().and_then(|_| {
+                    let at = format!("{}/name", domain_href(&host));
+                    let limit = limit.to_string();
+                    let more = [
+                        ("q", q.as_str()),
+                        ("after", &rows.last()?.name),
+                        ("limit", &limit),
+                    ];
+                    Some(next_href(&at, &more))
+                });
+                let rows: Vec<Value> = rows.into_iter().map(|r| row_json(&host, r)).collect();
+                json_rep(&json!({ "name": rows, "next": next }))
             })
         },
     )
@@ -589,8 +715,10 @@ fn names(store: Arc<Store>) -> AsyncFnEndpoint {
             "Every name, and what it answers.",
         )
         .action(
-            read("the names")
+            read("the names, in order")
                 .input(arg("q", STRING, "only names or addresses holding this").optional())
+                .input(arg("after", STRING, "only names after this one").optional())
+                .input(limit_arg())
                 .output(JSON),
         ),
     )
@@ -619,6 +747,13 @@ fn one_name(store: Arc<Store>) -> AsyncFnEndpoint {
                 return json_rep(&row_json(&host, &store.row(&host, &name)?));
             }
             writable(inv, &host)?;
+            // The name is exactly what the address says, or the answer would be about another.
+            if store::name(&name, &host)? != name {
+                return Err(Error::InvalidArgument {
+                    name: "name".into(),
+                    detail: format!("{name} is not a name's own address; leave out the last /"),
+                });
+            }
             let (at, by) = stamped(inv)?;
             let mut request = Request::new(Verb::Sink, iri(history(&host))?)
                 .with_arg("name", ArgRef::Inline(name.clone().into()))
@@ -633,14 +768,26 @@ fn one_name(store: Arc<Store>) -> AsyncFnEndpoint {
                     given.retain(|(k, _)| k != "reason");
                     given.push(("reason".into(), reason.into()));
                 }
-            } else if let Body::Json(value) = body(inv)? {
-                let p = proposal(value)?;
+            } else {
+                let p = match body(inv)? {
+                    Body::Json(value) => proposal(value)?,
+                    Body::Form(pairs) => from_pairs(pairs)?,
+                    Body::None => Proposal::default(),
+                };
                 if p.name.is_some() || p.undo.is_some() {
                     return Err(Error::InvalidArgument {
                         name: "content".into(),
                         detail: "the address already says which name; send target, status and version".into(),
                     });
                 }
+                // The body, over anything the address also says.
+                given.retain(|(k, _)| match k.as_str() {
+                    "target" => p.target.is_none(),
+                    "status" => p.status.is_none(),
+                    "reason" => p.reason.is_none(),
+                    "version" => p.version.is_none(),
+                    _ => true,
+                });
                 given.extend(p.target.map(|v| ("target".to_string(), v)));
                 given.extend(p.status.map(|v| ("status".to_string(), v.to_string())));
                 given.extend(p.reason.map(|v| ("reason".to_string(), v)));
@@ -672,8 +819,12 @@ fn one_name(store: Arc<Store>) -> AsyncFnEndpoint {
         )
         .action(paged(bound(read("the name"))))
         .action(provenance(content(
-            bound(write(Verb::Sink, "add the name, or point it somewhere else")),
-            "{\"target\": \"https://…\", \"status\": 303, \"version\": \"…\"}",
+            bound(write(Verb::Sink, "add the name, or point it somewhere else"))
+                .input(arg("target", STRING, FIELDS[1].2).optional())
+                .input(arg("status", INTEGER, FIELDS[2].2).optional())
+                .input(arg("reason", STRING, FIELDS[3].2).optional())
+                .input(arg("version", STRING, FIELDS[5].2).optional()),
+            "the same, as a form or JSON: {\"target\": \"https://…\", \"status\": 303}",
         )))
         .action(provenance(
             bound(write(Verb::Delete, "retire the name: it answers 410 from now on"))
@@ -693,12 +844,32 @@ fn changes(store: Arc<Store>) -> AsyncFnEndpoint {
                 let host = readable(inv)?;
                 if inv.request.verb != Verb::Sink {
                     if wants_page(inv)? {
-                        return page(inv, &View::new("history").host(&host)).await;
+                        let view = View::new("history").host(&host);
+                        return page(inv, &view.arg(&asked(inv, &["name", "before"])?)).await;
                     }
-                    let all = store.changes(&host)?;
-                    let list: Vec<Value> =
-                        all.iter().rev().map(|c| change_json(&host, c)).collect();
-                    return json_rep(&json!({ "change": list }));
+                    let name = inv.optional_str("name")?.map(str::trim).unwrap_or_default();
+                    let limit = limit(inv)?;
+                    let before = inv
+                        .optional_str("before")?
+                        .map(str::trim)
+                        .filter(|b| !b.is_empty());
+                    let before = before
+                        .map(|b| {
+                            b.parse().map_err(|_| Error::InvalidArgument {
+                                name: "before".into(),
+                                detail: format!("{b} is not the number of a change"),
+                            })
+                        })
+                        .transpose()?;
+                    let only = (!name.is_empty()).then_some(name);
+                    let (list, more) = store.newest(&host, only, before, limit)?;
+                    let next = list.last().filter(|_| more).map(|c| {
+                        let at = format!("{}/change", domain_href(&host));
+                        let (id, limit) = (c.id.to_string(), limit.to_string());
+                        next_href(&at, &[("name", name), ("before", &id), ("limit", &limit)])
+                    });
+                    let list: Vec<Value> = list.iter().map(|c| change_json(&host, c)).collect();
+                    return json_rep(&json!({ "change": list, "next": next }));
                 }
                 writable(inv, &host)?;
                 let (at, by) = stamped(inv)?;
@@ -740,7 +911,12 @@ fn changes(store: Arc<Store>) -> AsyncFnEndpoint {
             "A domain's history",
             "Every change, newest first: who, when, before and after. Send one to make it.",
         )
-        .action(paged(read("the history")))
+        .action(paged(
+            read("the history")
+                .input(arg("name", STRING, "only the changes to this name").optional())
+                .input(arg("before", INTEGER, "only changes older than this one").optional())
+                .input(limit_arg()),
+        ))
         .action(provenance(content(
             sink,
             "one change, or {\"change\": [ … ]}, made whole or not at all",
@@ -757,10 +933,11 @@ fn change(store: Arc<Store>) -> AsyncFnEndpoint {
                 let host = readable(inv)?;
                 let id = inv.bindings.get("id").unwrap_or_default().to_string();
                 inv.depends_on(history(&host));
-                let found = store
-                    .changes(&host)?
-                    .into_iter()
-                    .find(|c| c.id.to_string() == id)
+                let number = id.parse().ok().filter(|n: &u64| n.to_string() == id);
+                let found = number
+                    .map(|n| store.change(&host, n))
+                    .transpose()?
+                    .flatten()
                     .ok_or_else(|| Error::NotFound(format!("no change {id} on {host}")))?;
                 if wants_page(inv)? {
                     return page(inv, &View::new("change").host(&host).arg(&id)).await;
@@ -842,26 +1019,37 @@ fn resolution(store: Arc<Store>) -> AsyncFnEndpoint {
                     )
                     .await;
                 }
+                inv.depends_on(DOMAIN);
                 inv.depends_on(history(&host));
+                // What the server would be asked: no host, no query, and %-escapes read.
                 let bare = given
                     .strip_prefix(&format!("https://{host}"))
                     .unwrap_or(&given)
-                    .trim_matches('/')
-                    .to_string();
+                    .trim_start_matches('/');
+                let bare = bare.split(['?', '#']).next().unwrap_or_default();
+                let bare = bare.trim_end_matches('/');
+                let bare = ikigai_fn::html::percent_decode(bare, false)
+                    .map_err(|e| Problem::wrong("name", e.to_string()))?;
                 if bare.is_empty() {
-                    return Err(Problem {
-                        part: "name",
-                        sentence: "give a name, such as id/brian".into(),
-                        conflict: false,
-                    }
-                    .into());
+                    return Err(Problem::wrong("name", "give a name, such as id/brian").into());
                 }
+                let state = store.domain(&host)?.state;
+                let base = json!({"name": bare, "domain": state});
+                let found = |answers: Value, by: String, why: &str| {
+                    with(
+                        base.clone(),
+                        json!({"answers": answers, "by": by, "why": why}),
+                    )
+                };
                 let answer = match store.resolve(&host, &bare)? {
-                    Some((by, answer)) => with(
-                        json!({"name": bare, "answers": true, "by": by}),
+                    Resolved::Answers { by, answer } => with(
+                        with(base, json!({"answers": true, "by": by})),
                         answer_json(&answer),
                     ),
-                    None => json!({"name": bare, "answers": false}),
+                    Resolved::Nothing => with(base, json!({"answers": false})),
+                    Resolved::Private { by } => found(false.into(), by, "private"),
+                    Resolved::Broken { by } => found(false.into(), by, "broken"),
+                    Resolved::Elsewhere { by } => found(Value::Null, by, "elsewhere"),
                 };
                 json_rep(&answer)
             })
@@ -871,7 +1059,8 @@ fn resolution(store: Arc<Store>) -> AsyncFnEndpoint {
         about(
             "domain-resolution",
             "Try a name",
-            "What the resolver answers for a name, from its registry. Follows nothing.",
+            "What the resolver answers for a name once its domain is live, from the registry. \
+             Follows nothing.",
         )
         .action(paged(read("the answer").input(
             arg("name", STRING, "the name, or its whole address").optional(),

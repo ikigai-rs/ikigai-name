@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use ikigai_core::{ArgRef, Capability, Error, Iri, Kernel, ListenSpec, Request, Verb};
 use ikigai_name::registry::Registry;
-use ikigai_name_console::store::{Answer, Proposal, Store};
+use ikigai_name_console::store::{Answer, Proposal, Resolved, Store};
 use ikigai_name_console::{data, door, kernel, look::Look};
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -120,19 +120,14 @@ fn the_resolver_reads_what_the_console_writes() {
             HOST,
             &[
                 point("id/brian", "https://example.org/brian"),
-                point("id/a/b/c", "https://example.org/deep"),
+                point("id/c", "https://example.org/c"),
             ],
             AT,
             "test",
         )
         .unwrap();
     store
-        .commit(
-            HOST,
-            &[retire("id/a/b/c", "moved to the archive")],
-            AT,
-            "test",
-        )
+        .commit(HOST, &[retire("id/c", "moved to the archive")], AT, "test")
         .unwrap();
     let file = std::fs::read(dir.0.join("domain").join(HOST).join("registry.json")).unwrap();
     let registry = Registry::from_json(&file).unwrap();
@@ -143,9 +138,9 @@ fn the_resolver_reads_what_the_console_writes() {
         ("https://example.org/brian", 303)
     );
     assert!(registry
-        .lookup("id/a/b/c")
+        .lookup("id/c")
         .unwrap()
-        .redirection("id/a/b/c")
+        .redirection("id/c")
         .is_none());
     assert!(registry.lookup("id/nobody").is_none());
 }
@@ -239,6 +234,7 @@ fn names_that_would_answer_for_each_other_are_refused_in_words() {
     for name in [
         "id/a/b",
         "id",
+        "id/x/y",
         "../x",
         "id//b",
         "id/a b",
@@ -257,14 +253,20 @@ fn names_that_would_answer_for_each_other_are_refused_in_words() {
         "https://u:p@example.org/",
         "https://",
         "https://a b/",
+        // What the resolver refuses to answer with.
+        "https://example.org/\"<b>",
+        "https://example.org/%zz",
+        "https://example.org/\u{202e}gpj.exe",
     ] {
         let refused = store.trial(HOST, &point("id/z", target)).unwrap();
         assert_eq!(refused.unwrap_err().part, "target", "{target}");
     }
-    let own = store
-        .trial(HOST, &point("id/z", &format!("https://{HOST}/id/z")))
-        .unwrap();
-    assert_eq!(own.unwrap_err().part, "target");
+    for own in ["id/z", "id/%7a", "id/z/", "id/z?x=1"] {
+        let own = store
+            .trial(HOST, &point("id/z", &format!("https://{HOST}/{own}")))
+            .unwrap();
+        assert_eq!(own.unwrap_err().part, "target");
+    }
 }
 
 #[test]
@@ -286,7 +288,13 @@ fn a_crash_leaves_the_old_registry_or_the_new_one_with_its_record() {
         line = std::fs::read_to_string(&log).unwrap();
     }
     let first = line.lines().next().unwrap();
-    let next = |id| registry.with_file_name(format!("registry.next.{id}"));
+    let digest = {
+        use ikigai_core::{ReprType, Representation};
+        let bytes = Representation::new(ReprType::new("application/json"), old.clone());
+        let id = bytes.content_id().to_string();
+        id[id.len() - 12..].to_string()
+    };
+    let next = |id| registry.with_file_name(format!("registry.next.{id}.{digest}"));
     // Recorded, and not yet renamed: finished at the next start.
     std::fs::write(&registry, &old).unwrap();
     std::fs::write(next(2), &new).unwrap();
@@ -305,6 +313,261 @@ fn a_crash_leaves_the_old_registry_or_the_new_one_with_its_record() {
         .commit(HOST, &[point("id/a", "https://example.org/3")], AT, "test")
         .unwrap();
     assert_eq!(store.changes(HOST).unwrap().last().unwrap().id, 2);
+}
+
+#[test]
+fn a_request_of_several_changes_is_in_the_history_whole_or_not_at_all() {
+    let dir = dir();
+    let registry = dir.0.join("domain").join(HOST).join("registry.json");
+    let log = dir.0.join("console").join(HOST).join("change.jsonl");
+    let (store, _) = over(&dir);
+    store
+        .commit(HOST, &[point("id/a", "https://example.org/a")], AT, "test")
+        .unwrap();
+    let old = (
+        std::fs::read(&registry).unwrap(),
+        std::fs::read_to_string(&log).unwrap(),
+    );
+    let three = ["id/b", "id/c", "id/d"].map(|n| point(n, "https://example.org/"));
+    store.commit(HOST, &three, AT, "test").unwrap();
+    let whole = std::fs::read_to_string(&log).unwrap();
+    drop(store);
+    // Cut short at every byte of the three: only the first change ever happened.
+    for length in [1, 40, 90] {
+        let line = whole.lines().map(|l| l.len() + 1).collect::<Vec<_>>();
+        for lines in 1..=3 {
+            let at = line[..lines].iter().sum::<usize>() + length;
+            std::fs::write(&registry, &old.0).unwrap();
+            std::fs::write(&log, &whole[..at.min(whole.len() - 1)]).unwrap();
+            let store = Store::open(&dir.0).unwrap();
+            assert_eq!(store.changes(HOST).unwrap().len(), 1);
+            assert_eq!(std::fs::read_to_string(&log).unwrap(), old.1);
+            let made = store.commit(HOST, &three, AT, "test").unwrap();
+            assert_eq!(made.iter().map(|c| c.id).collect::<Vec<_>>(), [2, 3, 4]);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_write_that_fails_leaves_nothing_behind() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = dir();
+    let folder = dir.0.join("domain").join(HOST);
+    let log = dir.0.join("console").join(HOST).join("change.jsonl");
+    let (store, _) = over(&dir);
+    store
+        .commit(HOST, &[point("id/a", "https://example.org/a")], AT, "test")
+        .unwrap();
+    let before = std::fs::read(&log).unwrap();
+    // The rest of a line, as a full disk leaves it: read past, and written over.
+    std::fs::write(&log, [before.as_slice(), b"{\"id\":2,\"at"].concat()).unwrap();
+    assert_eq!(store.changes(HOST).unwrap().len(), 1);
+    assert_eq!(store.rows(HOST).unwrap().len(), 1);
+    let kept = std::fs::Permissions::from_mode(0o500);
+    std::fs::set_permissions(&folder, kept).unwrap();
+    let refused = store.commit(HOST, &[point("id/b", "https://example.org/b")], AT, "test");
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let said = refused.unwrap_err().to_string();
+    assert!(!said.contains(dir.0.to_str().unwrap()), "{said}");
+    assert_eq!(std::fs::read(&log).unwrap(), before);
+    store
+        .commit(HOST, &[point("id/b", "https://example.org/b")], AT, "test")
+        .unwrap();
+    assert_eq!(store.changes(HOST).unwrap().len(), 2);
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_registry_keeps_its_permissions_and_the_link_that_leads_to_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = dir();
+    let registry = dir.0.join("domain").join(HOST).join("registry.json");
+    let real = dir.0.join("elsewhere.json");
+    let (store, _) = over(&dir);
+    std::fs::rename(&registry, &real).unwrap();
+    std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::os::unix::fs::symlink(&real, &registry).unwrap();
+    store
+        .commit(HOST, &[point("id/a", "https://example.org/a")], AT, "test")
+        .unwrap();
+    assert!(std::fs::symlink_metadata(&registry).unwrap().is_symlink());
+    let mode = std::fs::metadata(&real).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    assert!(std::fs::read_to_string(&real).unwrap().contains("id/a"));
+}
+
+#[test]
+fn an_edit_made_by_hand_is_seen_and_never_written_over_unread() {
+    let dir = dir();
+    let registry = dir.0.join("domain").join(HOST).join("registry.json");
+    let (store, _) = over(&dir);
+    let commit = |p| store.commit(HOST, &[p], AT, "test");
+    commit(point("id/a", "https://example.org/1")).unwrap();
+    let read = store.row(HOST, "id/a").unwrap().version;
+    let text = std::fs::read_to_string(&registry).unwrap();
+    std::fs::write(&registry, text.replace("org/1", "org/hand")).unwrap();
+    let mine = Proposal {
+        version: Some(read),
+        ..point("id/a", "https://example.org/2")
+    };
+    assert!(matches!(commit(mine), Err(Error::Conflict(_))));
+    let now = store.row(HOST, "id/a").unwrap();
+    assert!(now.at.is_empty(), "the history does not say when: {now:?}");
+    let mine = Proposal {
+        version: Some(now.version),
+        ..point("id/a", "https://example.org/2")
+    };
+    let made = commit(mine).unwrap();
+    assert!(
+        matches!(&made[0].before, Some(Answer::Live { target, .. }) if target.ends_with("/hand")),
+        "what it replaced is in the history: {made:?}"
+    );
+    // A retired name whose entry is deleted is still a name that was given out.
+    commit(retire("id/a", "gone")).unwrap();
+    std::fs::write(&registry, "{\"namespaces\": []}").unwrap();
+    assert!(matches!(
+        commit(point("id/a", "https://example.org/3")),
+        Err(Error::Conflict(_))
+    ));
+}
+
+#[test]
+fn what_an_entry_says_besides_is_kept() {
+    let dir = dir();
+    let registry = dir.0.join("domain").join(HOST).join("registry.json");
+    let (store, _) = over(&dir);
+    let commit = |p| store.commit(HOST, &[p], AT, "test");
+    commit(point("id/a", "https://example.org/1")).unwrap();
+    let text = std::fs::read_to_string(&registry).unwrap();
+    let noted = text.replace("\"prefix\"", "\"note\": \"mine\", \"prefix\"");
+    std::fs::write(&registry, noted).unwrap();
+    if store.rows(HOST).is_err() {
+        return; // the resolver refuses a field it does not know, so there is none to keep
+    }
+    commit(point("id/a", "https://example.org/2")).unwrap();
+    let after = std::fs::read_to_string(&registry).unwrap();
+    assert!(after.contains("mine"), "{after}");
+}
+
+#[test]
+fn asking_again_for_what_is_already_so_is_harmless() {
+    let dir = dir();
+    let (store, _) = over(&dir);
+    let commit = |p| store.commit(HOST, &[p], AT, "test");
+    let new = Proposal {
+        version: Some("new".into()),
+        ..point("id/a", "https://example.org/1")
+    };
+    assert_eq!(commit(new.clone()).unwrap().len(), 1);
+    assert_eq!(commit(new).unwrap().len(), 0);
+    commit(point("id/a", "https://example.org/2")).unwrap();
+    let back = Proposal {
+        version: Some("2".into()),
+        ..undo(2)
+    };
+    assert_eq!(commit(back.clone()).unwrap().len(), 1);
+    assert_eq!(commit(back).unwrap().len(), 0);
+    // Nothing is retired that never was.
+    assert!(matches!(
+        commit(retire("id/never", "x")),
+        Err(Error::NotFound(_))
+    ));
+}
+
+#[tokio::test]
+async fn one_broken_domain_does_not_stop_the_others() {
+    let dir = dir();
+    {
+        let (store, _) = over(&dir);
+        store
+            .commit(OTHER, &[point("id/a", "https://example.org/")], AT, "test")
+            .unwrap();
+    }
+    std::fs::write(
+        dir.0.join("console").join(OTHER).join("change.jsonl"),
+        "not a change\n",
+    )
+    .unwrap();
+    std::fs::write(dir.0.join("domain").join(OTHER).join("registry.json"), "{").unwrap();
+    let (store, kernel) = over(&dir);
+    assert!(store.rows(OTHER).is_err());
+    let all = Capability::scoped([HOST, OTHER].map(|h| format!("{}{h}", data::CAP_READ)));
+    let listed = ask(&kernel, &all, Verb::Source, data::DOMAIN, &[]);
+    let listed = listed.await.unwrap();
+    assert_eq!(listed["domain"][0]["names"], 0);
+    let said = listed["domain"][1]["problem"].as_str().unwrap();
+    assert!(!said.contains(dir.0.to_str().unwrap()), "{said}");
+}
+
+/// The console says what the resolver's own endpoint answers, for each sort of entry.
+#[tokio::test]
+async fn a_name_tried_here_is_answered_as_the_resolver_answers_it() {
+    let dir = dir();
+    let at = dir.0.join("domain").join(HOST);
+    std::fs::create_dir_all(&at).unwrap();
+    let owner = "urn:cap:name:admin:x";
+    let registry = json!({"namespaces": [
+        {"prefix": "id/a", "owner": owner, "strategy": "redirect", "target": "https://example.org/a"},
+        {"prefix": "id/gone", "owner": owner, "strategy": "retired", "reason": "moved"},
+        {"prefix": "id/own", "owner": owner, "strategy": "redirect", "target": "https://example.org/o", "public": false},
+        {"prefix": "id/bad", "owner": owner, "strategy": "redirect", "target": "https://example.org/%zz"},
+        {"prefix": "all", "owner": owner, "strategy": "redirect", "target": "https://example.org/all/"},
+    ]})
+    .to_string();
+    std::fs::write(at.join("registry.json"), &registry).unwrap();
+    let store = Store::open(&dir.0).unwrap();
+    let source = ikigai_core::EndpointSpace::new().bind(
+        ikigai_core::Exact::new("urn:name:registry-source"),
+        ikigai_core::FnEndpoint::new("source", move |_: &ikigai_core::Invocation<'_>| {
+            let json = ikigai_core::ReprType::new("application/json");
+            Ok(ikigai_core::Representation::new(json, registry.clone()))
+        }),
+    );
+    let resolver = Kernel::new(Arc::new(ikigai_core::Fallback::new(vec![
+        Arc::new(ikigai_name::space()) as Arc<dyn ikigai_core::Space>,
+        Arc::new(source),
+    ])));
+    for name in [
+        "id/a", "id/gone", "id/own", "id/bad", "id/none", "all/x", "all",
+    ] {
+        let doc = Iri::parse(format!("urn:name:doc:{name}")).unwrap();
+        let served = resolver
+            .issue(
+                Request::new(Verb::Source, doc),
+                &Capability::scoped([""; 0]),
+            )
+            .await;
+        let ours = store.resolve(HOST, name).unwrap();
+        let agree = match (&ours, &served) {
+            (
+                Resolved::Answers {
+                    answer: Answer::Live { target, status },
+                    ..
+                },
+                Ok(r),
+            ) => {
+                let to = r.as_redirect().unwrap();
+                (to.location.as_str(), to.status.code()) == (target.as_str(), *status)
+            }
+            (
+                Resolved::Answers {
+                    answer: Answer::Retired { .. },
+                    ..
+                },
+                Err(e),
+            ) => {
+                matches!(e, Error::Gone(_))
+            }
+            (Resolved::Private { .. } | Resolved::Nothing, Err(e)) => {
+                matches!(e, Error::NotFound(_))
+            }
+            (Resolved::Broken { .. }, Err(e)) => matches!(e, Error::Endpoint(_)),
+            _ => false,
+        };
+        assert!(agree, "{name}: {ours:?}, and the resolver: {served:?}");
+    }
 }
 
 #[test]
@@ -541,7 +804,7 @@ const PAGE: &str = "Accept: text/html,*/*;q=0.8";
 async fn a_program_adds_points_retires_and_undoes_a_name() {
     let dir = dir();
     let at = serve(&dir).await;
-    let name = format!("/domain/name/{HOST}/namespace/prefix/id/name/a%2Fb");
+    let name = format!("/domain/name/{HOST}/namespace/prefix/id/name/ab");
     let (code, _) = send(at, &format!("GET {name}"), &[], "").await;
     assert_eq!(code, 404);
     let (code, answer) = send(
@@ -552,22 +815,27 @@ async fn a_program_adds_points_retires_and_undoes_a_name() {
     )
     .await;
     assert_eq!(code, 200, "{answer}");
-    assert!(answer.contains("\"name\": \"id/a/b\""), "{answer}");
-    let (_, answer) = send(at, &format!("GET {name}"), &[], "").await;
-    let etag = answer
-        .lines()
-        .find_map(|l| l.strip_prefix("Etag: "))
-        .unwrap()
-        .to_string();
+    assert!(answer.contains("\"name\": \"id/ab\""), "{answer}");
     let two = r#"{"target":"https://example.org/2"}"#;
-    let held = format!("If-Match: {etag}");
-    let (code, _) = send(at, &format!("PUT {name}"), &[JSON, &held], two).await;
+    // Refused in words, not checked in a way two writers could both pass.
+    let (code, answer) = send(at, &format!("PUT {name}"), &[JSON, "If-Match: *"], two).await;
+    assert!(code == 400 && answer.contains("`version`"), "{answer}");
+    let one = r#"{"target":"https://example.org/2","version":"1"}"#;
+    let (code, _) = send(at, &format!("PUT {name}"), &[JSON], one).await;
     assert_eq!(code, 200);
-    let (code, _) = send(at, &format!("PUT {name}"), &[JSON, &held], two).await;
-    assert_eq!(code, 412, "a write over a version that is gone");
     let stale = r#"{"target":"https://example.org/3","version":"1"}"#;
     let (code, answer) = send(at, &format!("PUT {name}"), &[JSON], stale).await;
     assert_eq!(code, 409, "{answer}");
+    let form = "target=https%3A%2F%2Fexample.org%2F4";
+    let (code, answer) = send(at, &format!("PUT {name}"), &[FORM], form).await;
+    assert!(code == 200 && answer.contains("org/4"), "{answer}");
+    let (code, _) = send(at, &format!("PUT {name}%2F"), &[JSON], two).await;
+    assert_eq!(code, 400, "an address that is not the name's own");
+    let (_, answer) = send(at, &format!("GET {name}"), &[], "").await;
+    assert!(answer.contains("org/4"), "{answer}");
+    let why = r#"{"reason":"moved"}"#;
+    let (code, _) = send(at, &format!("DELETE {name}"), &[JSON], why).await;
+    assert_eq!(code, 400, "a reason nobody would read");
     let (code, _) = send(at, &format!("DELETE {name}?reason=moved"), &[], "").await;
     assert_eq!(code, 200);
     let (code, _) = send(at, &format!("DELETE {name}"), &[], "").await;
@@ -577,12 +845,109 @@ async fn a_program_adds_points_retires_and_undoes_a_name() {
     let (_, answer) = send(at, &format!("GET {name}"), &[], "").await;
     assert!(answer.contains("\"reason\": \"moved\""), "{answer}");
     let change = format!("POST /domain/name/{HOST}/change");
-    let (code, answer) = send(at, &change, &[JSON], r#"{"undo":3}"#).await;
+    let (code, answer) = send(at, &change, &[JSON], r#"{"undo":4}"#).await;
     assert_eq!(code, 200, "{answer}");
     assert!(answer.contains("urn:name:console:person:ann"), "{answer}");
     let (code, answer) = send(at, &change, &[JSON], r#"{"nmae":"id/x"}"#).await;
     assert_eq!(code, 400, "{answer}");
     assert!(answer.contains("nmae"), "{answer}");
+    let put = format!("PUT /domain/name/{HOST}");
+    for wrong in [
+        r#"{"stat":"live"}"#,
+        r#"{"state":3}"#,
+        r#""live""#,
+        r#"{"state":"on"}"#,
+    ] {
+        let (code, answer) = send(at, &put, &[JSON], wrong).await;
+        assert_eq!(code, 400, "{wrong}: {answer}");
+    }
+    let (code, answer) = send(at, &put, &[FORM], "state=live").await;
+    assert!(code == 200 && answer.contains("live"), "{answer}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_of_eight_writers_of_the_same_version_is_first() {
+    let dir = dir();
+    let at = serve(&dir).await;
+    let put = format!("PUT /domain/name/{HOST}/namespace/prefix/id/name/x");
+    let mut writers = Vec::new();
+    for n in 0..8 {
+        let put = put.clone();
+        let body = format!(r#"{{"target":"https://example.org/{n}","version":"new"}}"#);
+        writers.push(tokio::spawn(async move {
+            send(at, &put, &[JSON], &body).await.0
+        }));
+    }
+    let mut codes = Vec::new();
+    for writer in writers {
+        codes.push(writer.await.unwrap());
+    }
+    codes.sort();
+    assert_eq!(codes, [200, 409, 409, 409, 409, 409, 409, 409]);
+}
+
+#[tokio::test]
+async fn a_long_list_is_given_a_page_at_a_time() {
+    let dir = dir();
+    {
+        let (store, _) = over(&dir);
+        for part in 0..3 {
+            let some: Vec<Proposal> = (0..900)
+                .map(|n| point(&format!("id/n{part}{n:03}"), "https://example.org/"))
+                .collect();
+            store.commit(HOST, &some, AT, "test").unwrap();
+        }
+    }
+    let at = serve(&dir).await;
+    for tail in ["name", "change"] {
+        let mut path = format!("/domain/name/{HOST}/{tail}?limit=1000");
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..5 {
+            let (code, answer) = send(at, &format!("GET {path}"), &[], "").await;
+            assert_eq!(code, 200, "{path}");
+            let (_, body) = answer.split_once("\r\n\r\n").unwrap();
+            let body: Value = serde_json::from_str(body).unwrap();
+            for one in body[tail].as_array().unwrap() {
+                assert!(seen.insert(one["name"].to_string()), "twice: {one}");
+            }
+            match body["next"].as_str() {
+                Some(next) => path = next.to_string(),
+                None => break,
+            }
+        }
+        assert_eq!(seen.len(), 2700, "{tail}");
+    }
+    let mut path = format!("/domain/name/{HOST}");
+    for link in ["More names", "Earlier changes"] {
+        let (code, page) = send(at, &format!("GET {path}"), &[PAGE], "").await;
+        assert_eq!(code, 200, "{path}");
+        assert!(page.contains(link), "{path}");
+        let to = page
+            .split("href=\"")
+            .filter_map(|p| p.split_once('"'))
+            .find(|(_, rest)| rest.split_once('<').is_some_and(|(t, _)| t.ends_with(link)))
+            .map(|(href, _)| href.replace("&amp;", "&"))
+            .unwrap();
+        let (code, second) = send(at, &format!("GET {to}"), &[PAGE], "").await;
+        assert_eq!(code, 200, "{to}");
+        assert_ne!(page, second);
+        path = format!("/domain/name/{HOST}/change");
+    }
+}
+
+#[tokio::test]
+async fn an_error_page_says_what_is_wrong_and_not_how_it_is_coded() {
+    let dir = dir();
+    let at = serve(&dir).await;
+    let own = format!("Origin: http://{at}");
+    let to = "Sec-Fetch-Mode: navigate";
+    let (code, page) = send(at, "POST /add", &[FORM, &own, PAGE, to], "domain=no").await;
+    assert_eq!(code, 400);
+    assert!(!page.contains("invalid argument"), "{page}");
+    let gone = "GET /domain/name/nowhere.example.org";
+    let (code, page) = send(at, gone, &[PAGE, to], "").await;
+    assert_eq!(code, 404);
+    assert_eq!(page.matches("There is no such page").count(), 1, "{page}");
 }
 
 #[tokio::test]
@@ -661,6 +1026,12 @@ async fn only_this_doors_own_pages_and_programs_may_write() {
         "{answer}"
     );
     let (code, answer) = send(at, &save, &[FORM, &own, "HX-Request: true"], body).await;
+    assert!(
+        code == 200 && answer.contains("Nothing to change"),
+        "{answer}"
+    );
+    let other = "name=id%2Fx&target=https%3A%2F%2Fexample.org%2F9&version=new";
+    let (code, answer) = send(at, &save, &[FORM, &own, "HX-Request: true"], other).await;
     assert_eq!(
         code, 409,
         "the page was made for a new name, and it is not new: {answer}"

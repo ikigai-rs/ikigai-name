@@ -23,7 +23,7 @@ report a barrier. It is not a conformance claim.
 
 - Every page works without script and without a pointer. Script updates a page in place.
 - One `h1`, landmarks with their own names, a skip link, and tables with header cells.
-- State is said in words, never by color alone.
+- State is said in words, never by color alone, and a refusal is a sentence, not a code.
 - Colors are ikigai-ui's fifteen tokens. A look whose text or control borders fall below the WCAG
   contrast floor is refused at the start. Light, dark and high contrast.
 - Pages wrap at 375 CSS pixels and never scroll sideways.
