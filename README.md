@@ -1203,7 +1203,7 @@ resource:
 /-/git/{ns}    → urn:name:git-refresh:{ns}   with --git: a signed POST and nothing else
 /-/resolution/iri/{iri} → urn:name:resolution:iri:{iri}
 /{ns}          → urn:name:doc:{ns}            a path, or a urn: or tag: IRI
-/{ns}/{doc}    → urn:name:doc:{ns}/{doc}
+/{ns}/{doc}    → urn:name:doc:{ns}/{doc}     and so on, to 16 segments
 ```
 
 The asset paths begin with `-`, which no namespace prefix can, so they never
@@ -1224,12 +1224,18 @@ authenticated transport. `--count-names` adds one write scope, held by a backgro
 task and limited to `seen/`, which no request can reach. `--git` adds another, limited to
 `git/`, held by a background task and by a `POST` whose signature verifies.
 
+## The console
+
+[`console/`](console/README.md) is a second program: pages and an API for the owner of a domain
+of names. It adds a name, points it somewhere else, retires it and undoes a change, shows what a
+change would do before it is made, and keeps the history. It writes the registry file this server
+reads, and either runs without the other. It has no sign-in yet, so it opens only on the machine
+it runs on.
+
 ## Known limitations
 
-- **The standalone server routes at most two path segments.** `/{ns}` and
-  `/{ns}/{doc}` are its document routes, so `GET /catalog/item/2019/42` is `404`
-  there, and a rule that matches more than one segment below a one-segment prefix
-  is reachable through `urn:name:document` and `urn:name:resolve` but not over HTTP.
+- **The standalone server serves names of at most 16 path segments.** A longer path is
+  `404` there. `urn:name:document` and `urn:name:resolve` have no such limit.
 
 ## 0.9.0 migration
 

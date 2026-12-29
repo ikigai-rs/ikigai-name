@@ -58,6 +58,18 @@
   of answering), or stay on this version. And an older binary **drops `table` and `names`
   for good** the next time it writes the registry (a claim, an admin update or a
   re-point): put them back by hand after returning to this version.
+- The standalone server answers names of up to 16 path segments (ledger #5411). It had routes for
+  one and two, so `GET /catalog/item/2019/42` was `404` although a rule matched it. A hosted
+  namespace, a redirect with rules and a retired one all answer at any of these
+  depths as they did at two.
+  **Upgrade from older versions:** nothing to do. A path of three segments or more under a claimed
+  prefix used to be `404` and now answers as its namespace says: `/resmud/core/a/b` answers the
+  document `/resmud/core/a` does. A namespace that wants `404` for names it does not hold sets
+  `"names": "exact"` or `"terms"`, as before.
+- A console for the owner of a domain of names, in [`console/`](console/README.md): pages and an
+  API over the registry file the resolver serves, with a history, a trial of each change, and
+  undo. It is a separate, unpublished crate (`ikigai-name-console`), it opens only on this
+  machine until it has sign-in, and nothing in this crate changes.
 
 ## 0.10.1
 
