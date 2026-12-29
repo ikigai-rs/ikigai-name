@@ -2,6 +2,13 @@
 
 ## Unreleased (0.11.0)
 
+- **The console changes names that are rows of a table** (ledger #5414): a name below a
+  redirect entry with a `urn:file:` table is read, changed, tried, retired, undone and exported
+  through the same addresses and history as a name that is an entry of its own. A changed table
+  is prepared beside itself, recorded, compared and renamed before the registry; a crash between
+  the record and the rename is finished, or undone when a file was edited meanwhile, at the next
+  start. The history of a table's names starts at this upgrade; an older console leaves the table
+  alone again and ignores `*.next.*` files beside it.
 - **Domains as data** (ledger #5413): `--domains FILE` names a domain set under `--root`
   (`urn:name:domain`, `urn:name:domain:name:{host}`; states `waiting`, `live`,
   `suspended`, `left`, each with `since`). The server reads it every 2 seconds, uncached

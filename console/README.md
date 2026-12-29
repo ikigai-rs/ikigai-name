@@ -72,7 +72,8 @@ DIR/console/{host}/change.jsonl     its history, one change a line
 
 Point the resolver at a domain with `--tenant {host}=DIR/domain/{host}`. The registry is the
 resolver's own format, so a domain set up by hand appears in the console, and entries the console
-does not manage (a hosted vocabulary, rewrite rules, a table of names) are shown and left alone.
+does not manage (a hosted vocabulary, rewrite rules) are shown and left alone. A table of names
+is managed: see below.
 
 A resolver started with `--cache-files` reads a changed registry only after a restart.
 
@@ -83,6 +84,32 @@ old registry, or the new one with its record. One console holds a folder at a ti
 **You may edit a registry by hand while the console runs.** Open pages show the edit. The name gets
 a new version, so nobody writes over it without having seen it, and the next change to that name
 keeps what you wrote as its "before". The history does not say who edited the file, or when.
+
+### A name may be a row of a table
+
+An entry such as `{"prefix": "id", "strategy": "redirect", "names": "exact", "table":
+"urn:file:id.names.json"}` gives each name below `id` the answer of its row in
+`DIR/domain/{host}/id.names.json` (the resolver's table of names). The console reads, changes,
+tries, undoes and exports those names exactly as it does names that are entries of their own,
+through the same addresses and in the same history: a caller does not see which a name is. A
+changed row is written to the table and the registry is left as it is. A table that is not a
+`urn:file:` file of the domain's folder, that is missing, or that the resolver would refuse is
+left alone, as before.
+
+A table is written as the registry is: prepared beside itself (`id.names.json.next.{id}.{digest}`),
+recorded with the rest of its request, compared with what was read, and renamed, tables first and
+the registry last. A crash between the record and the rename is finished at the next start when
+every prepared file still replaces what the request read; when one was edited by hand meanwhile,
+the edit stands, the request is removed from the history, and its prepared files are deleted.
+An edit of a table by hand gets the row a new version, as an edit of the registry does.
+
+**Moving names from entries to a table.** Stop the console, replace the entries `id/ann`,
+`id/bob`, … with one entry `id` naming a table, and write the table with one row per name, each
+saying what its entry said: the same `target` and the same `status` (a row with no status answers
+with the entry's, and 302 when the entry names none), or `retired` with the same reason. Start
+the console again. Every name keeps its answer, its version and its history, because a version is
+the last change whose answer the name still gives, and an undo of a change made before the move
+writes the row. Moving back is the same edit the other way.
 
 ## Who may do what
 

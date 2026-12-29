@@ -15,6 +15,16 @@
 //! removes it. So a crash or a full disk leaves either the old registry and no record or, after
 //! [`Store::open`] has finished the rename, the new registry and its record.
 //!
+//! **A name may also be a row of a table** (`src/table.rs` of the resolver): an entry `id` that
+//! names `"table": "urn:file:id.names.json"` gives each name below it, `id/brian`, the answer of
+//! its row in `{root}/domain/{host}/id.names.json`. A caller does not see which of the two a name
+//! is: it reads, changes, tries, undoes and exports both the same way, and the history is one.
+//! A table is a second file of the same folder, kept by the same promises: a changed table is
+//! prepared beside itself (`id.names.json.next.{id}.{digest}`), recorded in the history with the
+//! rest of its request, and renamed into place before the registry is. [`Store::open`] finishes
+//! the renames of a request whose record is whole and whose files still hold what the request
+//! read, and otherwise removes the request's record and every file it prepared.
+//!
 //! **An edit made to a registry by hand is seen, and never overwritten unread.** A name whose
 //! answer is not the one the history left has a version of its own, so a write that states the
 //! version read before the edit is refused, and so is one computed while the edit was saved.
@@ -496,6 +506,109 @@ struct Checked {
     registry: Arc<Registry>,
 }
 
+/// A table of names the console can change: one `urn:file:` table of a redirect entry, which
+/// the resolver would serve.
+#[derive(Debug, Clone)]
+struct Sheet {
+    /// The entry's prefix: `id`.
+    prefix: String,
+    /// The file, in the domain's folder.
+    path: PathBuf,
+    /// The status a row with none answers with: the entry's.
+    status: u16,
+    /// The bytes as read, to see an edit made meanwhile.
+    read: Arc<Vec<u8>>,
+    /// What they say, and what this request has made of it.
+    value: Value,
+    /// Whether this request changed it.
+    changed: bool,
+}
+
+impl Sheet {
+    fn rows(&self) -> &[Value] {
+        self.value
+            .get("rows")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
+
+    /// The row of `below`, the name under the prefix.
+    fn row(&self, below: &str) -> Option<&Value> {
+        self.rows()
+            .iter()
+            .find(|r| r.get("name").and_then(Value::as_str) == Some(below))
+    }
+
+    fn answer(&self, row: &Value) -> Answer {
+        let text = |key: &str| row.get(key).and_then(Value::as_str);
+        match (text("retired"), text("target")) {
+            (Some(reason), _) => Answer::Retired {
+                reason: reason.to_string(),
+            },
+            (None, target) => Answer::Live {
+                target: target.unwrap_or_default().to_string(),
+                status: row
+                    .get("status")
+                    .and_then(Value::as_u64)
+                    .and_then(|s| u16::try_from(s).ok())
+                    .unwrap_or(self.status),
+            },
+        }
+    }
+
+    /// Put `answer` in the row of `below`, in its place, or after the others for a new name.
+    fn set(&mut self, below: &str, answer: &Answer) {
+        let row = match answer {
+            Answer::Live { target, status } => {
+                json!({"name": below, "target": target, "status": status})
+            }
+            Answer::Retired { reason } => json!({"name": below, "retired": reason}),
+            Answer::Managed { .. } => return,
+        };
+        if !self.value.is_object() {
+            self.value = json!({});
+        }
+        if !self.value["rows"].is_array() {
+            self.value["rows"] = json!([]);
+        }
+        let rows = self.value["rows"].as_array_mut().expect("just set");
+        match rows
+            .iter_mut()
+            .find(|r| r.get("name").and_then(Value::as_str) == Some(below))
+        {
+            Some(slot) => *slot = row,
+            None => rows.push(row),
+        }
+        self.changed = true;
+    }
+}
+
+/// The file a table IRI names in a domain's folder, when it is one this console may write: a
+/// `urn:file:` path that stays inside the folder.
+fn table_file(iri: &str) -> Option<PathBuf> {
+    let rest = iri.strip_prefix("urn:file:")?;
+    let fine = !rest.is_empty()
+        && !rest.starts_with('/')
+        && rest
+            .split('/')
+            .all(|part| !part.is_empty() && part != "." && part != ".." && !part.contains('\\'));
+    fine.then(|| PathBuf::from(rest))
+}
+
+/// A file a write prepared: its new bytes, where it goes, the prepared file, the bytes it
+/// replaces, and what it is, in words.
+type Prepared<'a> = (&'a [u8], &'a Path, &'a Path, &'a [u8], &'static str);
+
+/// What a table's pending file is called, beside it.
+fn pending_of(path: &Path, id: u64, over: &str) -> PathBuf {
+    let file = path
+        .file_name()
+        .map(|f| f.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    path.with_file_name(format!("{file}{TABLE_PENDING}{id}.{over}"))
+}
+
 /// One domain's registry and history, read once for one request.
 #[derive(Debug, Clone)]
 struct Book {
@@ -504,6 +617,8 @@ struct Book {
     read: Checked,
     registry: Arc<Value>,
     past: Arc<Past>,
+    // The tables of names this console may change.
+    sheets: Vec<Sheet>,
     // What this request has changed so far.
     made: Vec<Change>,
 }
@@ -564,12 +679,49 @@ impl Book {
             .iter()
             .filter_map(|e| Some(self.row_of(e.get("prefix")?.as_str()?, e)))
             .collect();
+        for sheet in &self.sheets {
+            rows.extend(sheet.rows().iter().filter_map(|row| {
+                let below = row.get("name")?.as_str()?;
+                Some(self.row_in(&format!("{}/{below}", sheet.prefix), sheet, row))
+            }));
+        }
         rows.sort_by(|a, b| a.name.cmp(&b.name));
         rows
     }
 
     fn row(&self, name: &str) -> Option<Row> {
+        if let Some((n, below)) = self.sheet_of(name) {
+            let sheet = &self.sheets[n];
+            return Some(self.row_in(name, sheet, sheet.row(below)?));
+        }
         Some(self.row_of(name, self.entry(name)?))
+    }
+
+    /// The table `name` is a row of, and the part of it below the table's prefix.
+    fn sheet_of<'n>(&self, name: &'n str) -> Option<(usize, &'n str)> {
+        self.sheets.iter().enumerate().find_map(|(n, sheet)| {
+            let below = name.strip_prefix(&sheet.prefix)?.strip_prefix('/')?;
+            (!below.is_empty()).then_some((n, below))
+        })
+    }
+
+    /// A row of a table, as a name: versioned as an entry is, by its history and its row.
+    fn row_in(&self, name: &str, sheet: &Sheet, row: &Value) -> Row {
+        let answer = sheet.answer(row);
+        let change = self.last(name);
+        let (version, at) = match change {
+            Some(c) if c.after == answer => (c.id.to_string(), c.at.clone()),
+            _ => {
+                let id = change.map_or(0, |c| c.id);
+                (format!("{id}.{}", digest(row)), String::new())
+            }
+        };
+        Row {
+            name: name.to_string(),
+            answer,
+            version,
+            at,
+        }
     }
 
     fn plan(&self, p: &Proposal) -> Result<Plan, Problem> {
@@ -734,9 +886,11 @@ impl Book {
                 ));
             }
         }
+        // A row of a table is under its entry by design, and a table holds no two rows by name.
+        let in_table = self.sheet_of(&name).is_some();
         if let Some(other) = self.entries().iter().find_map(|e| {
             let prefix = e.get("prefix")?.as_str()?;
-            (prefix != name && overlaps(prefix, &name)).then_some(prefix)
+            (!in_table && prefix != name && overlaps(prefix, &name)).then_some(prefix)
         }) {
             let sentence = if name.len() > other.len() {
                 format!("{other} already answers for every name below it, {name} included")
@@ -800,8 +954,13 @@ impl Book {
         Ok(said)
     }
 
-    /// Put `plan` in the registry held here.
+    /// Put `plan` in the registry held here, or in its table.
     fn apply(&mut self, plan: &Plan) {
+        if let Some((n, below)) = self.sheet_of(&plan.name) {
+            let below = below.to_string();
+            self.sheets[n].set(&below, &plan.after);
+            return;
+        }
         // What else the entry says (`public`, or a field this console does not know) is kept.
         let mut entry = self
             .entry(&plan.name)
@@ -891,6 +1050,7 @@ pub struct Store {
 }
 
 const PENDING: &str = "registry.next.";
+const TABLE_PENDING: &str = ".next.";
 
 impl Store {
     /// Open `root`, creating it when it is not there, and finish a write a crash interrupted.
@@ -965,26 +1125,62 @@ impl Store {
         let past = self.past(host)?;
         self.cut(host, past.good)?;
         let registry = self.registry_file(host)?;
-        let now = digest_of(&fs::read(&registry).map_err(|e| io(&registry, e))?);
-        let dir = registry.parent().unwrap_or(Path::new("."));
-        for entry in fs::read_dir(dir).map_err(|e| io(dir, e))? {
-            let entry = entry.map_err(|e| io(dir, e))?;
-            let file = entry.file_name().to_string_lossy().into_owned();
-            let Some((id, over)) = file.strip_prefix(PENDING).and_then(|f| f.split_once('.'))
-            else {
+        // Every file a request prepared: (the file, where it goes, its request, what it replaces).
+        let mut found: Vec<(PathBuf, PathBuf, String, String)> = Vec::new();
+        let mut look = |dir: &Path, start: &str, into: &Path| -> Result<(), Error> {
+            let listed = match fs::read_dir(dir) {
+                Ok(listed) => listed,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(e) => return Err(io(dir, e)),
+            };
+            for entry in listed {
+                let entry = entry.map_err(|e| io(dir, e))?;
+                let file = entry.file_name().to_string_lossy().into_owned();
+                if let Some((id, over)) = file.strip_prefix(start).and_then(|f| f.split_once('.')) {
+                    found.push((entry.path(), into.to_path_buf(), id.into(), over.into()));
+                }
+            }
+            Ok(())
+        };
+        let dir = registry.parent().unwrap_or(Path::new(".")).to_path_buf();
+        look(&dir, PENDING, &registry)?;
+        let value: Value = fs::read(&registry)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        for entry in value["namespaces"].as_array().into_iter().flatten() {
+            let Some(file) = entry["table"].as_str().and_then(table_file) else {
                 continue;
             };
-            if past.last_id() > 0 && id.parse() == Ok(past.last_id()) {
-                if over == now {
-                    fs::rename(entry.path(), &registry).map_err(|e| io(&entry.path(), e))?;
-                    sync_dir(dir)?;
-                    continue;
-                }
-                // The registry was edited by hand after the crash, and the edit stands. Nobody
-                // was told that the interrupted request was saved, so it never happened.
-                self.cut(host, past.before)?;
+            let path = dir.join(file);
+            let name = path.file_name().map(|f| f.to_string_lossy().into_owned());
+            if let (Some(name), Some(parent)) = (name, path.parent()) {
+                look(parent, &format!("{name}{TABLE_PENDING}"), &path)?;
             }
-            fs::remove_file(entry.path()).map_err(|e| io(&entry.path(), e))?;
+        }
+        let last = past.last_id();
+        let (ours, stale): (Vec<_>, Vec<_>) = found
+            .into_iter()
+            .partition(|(_, _, id, _)| last > 0 && id.parse() == Ok(last));
+        let now = |path: &Path| fs::read(path).map(|b| digest_of(&b)).unwrap_or_default();
+        if ours.iter().all(|(_, into, _, over)| now(into) == *over) {
+            // Tables first, then the registry, as the write does.
+            let mut ours = ours;
+            ours.sort_by_key(|(_, into, _, _)| *into == registry);
+            for (next, into, _, _) in &ours {
+                fs::rename(next, into).map_err(|e| io(next, e))?;
+                sync_dir(into.parent().unwrap_or(Path::new(".")))?;
+            }
+        } else {
+            // A file was edited by hand after the crash, and the edit stands. Nobody was told
+            // that the interrupted request was saved, so it never happened.
+            self.cut(host, past.before)?;
+            for (next, ..) in &ours {
+                fs::remove_file(next).map_err(|e| io(next, e))?;
+            }
+        }
+        for (next, ..) in &stale {
+            fs::remove_file(next).map_err(|e| io(next, e))?;
         }
         Ok(())
     }
@@ -1088,13 +1284,65 @@ impl Store {
                 checked
             }
         };
+        let sheets = self.sheets(host, &read)?;
         Ok(Book {
             host: host.to_string(),
             registry: read.value.clone(),
             read,
             past: self.past(host)?,
+            sheets,
             made: Vec::new(),
         })
+    }
+
+    /// The tables of a registry that this console may change: a redirect entry's `urn:file:`
+    /// table that is there and that the resolver would serve. Any other table is left alone, and
+    /// its names are refused as before.
+    fn sheets(&self, host: &str, read: &Checked) -> Result<Vec<Sheet>, Error> {
+        let mut sheets = Vec::new();
+        let dir = self.registry_path(host);
+        let dir = dir.parent().unwrap_or(Path::new("."));
+        let entries = read.value["namespaces"].as_array().into_iter().flatten();
+        for entry in entries {
+            let (Some(prefix), Some(file)) = (
+                entry["prefix"].as_str(),
+                entry["table"].as_str().and_then(table_file),
+            ) else {
+                continue;
+            };
+            let Some(namespace) = read.registry.lookup(prefix).filter(|n| n.prefix == prefix)
+            else {
+                continue;
+            };
+            // A path, as the console's names are; a table under an IRI joins its rows with `:`.
+            if entry["strategy"] != "redirect" || prefix.contains(':') {
+                continue;
+            }
+            let path = dir.join(file);
+            let bytes = match fs::read(&path) {
+                Ok(bytes) => bytes,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(io(&path, e)),
+            };
+            if ikigai_name::table::Table::parse_for(namespace, &bytes).is_err() {
+                continue;
+            }
+            let Ok(value) = serde_json::from_slice(&bytes) else {
+                continue;
+            };
+            sheets.push(Sheet {
+                prefix: prefix.to_string(),
+                path,
+                status: entry["status"]
+                    .as_u64()
+                    .and_then(|s| u16::try_from(s).ok())
+                    .unwrap_or_else(|| RedirectStatus::default().code()),
+                read: Arc::new(bytes),
+                value,
+                changed: false,
+            });
+        }
+        Ok(sheets)
     }
 
     /// A domain's record.
@@ -1182,8 +1430,14 @@ impl Store {
             return Ok(Resolved::Private { by });
         }
         let entry = book.entry(&by).map(answer_of);
-        // Its table decides, before its address does, and this console does not read tables.
+        // Its table decides first: a row is answered here, and anything else by the server.
         if matches!(&entry, Some(Answer::Managed { how }) if how == "table") {
+            if let Some(row) = book.row(path).filter(|_| book.sheet_of(path).is_some()) {
+                return Ok(Resolved::Answers {
+                    by,
+                    answer: row.answer,
+                });
+            }
             return Ok(Resolved::Elsewhere { by });
         }
         let answer = match found.redirection(path) {
@@ -1268,12 +1522,40 @@ impl Store {
         // The resolver refuses a whole registry for one bad entry, so it is checked as a whole.
         let registry = Registry::from_json(&bytes)
             .map_err(|e| Error::Conflict(format!("the registry would be refused: {e}")))?;
+        // And a whole table for one bad row.
+        let mut tables = Vec::new();
+        for sheet in book.sheets.iter().filter(|s| s.changed) {
+            let mut table = serde_json::to_vec_pretty(&sheet.value)
+                .map_err(|e| Error::Endpoint(e.to_string()))?;
+            table.push(b'\n');
+            if let Some(namespace) = registry.lookup(&sheet.prefix) {
+                ikigai_name::table::Table::parse_for(namespace, &table).map_err(|e| {
+                    Error::Conflict(format!(
+                        "the table of {} would be refused: {e}",
+                        sheet.prefix
+                    ))
+                })?;
+            }
+            let next = pending_of(&sheet.path, last, &digest_of(&sheet.read));
+            tables.push((sheet, table, next));
+        }
         let path = self.registry_file(host)?;
         let next = path.with_file_name(format!("{PENDING}{last}.{}", digest_of(&book.read.bytes)));
-        let saved = self.save(host, &book, &made, &bytes, &path, &next);
+        // A change only to rows leaves the registry as it is.
+        let registry_too = *book.registry != *book.read.value;
+        let saved = self.save(
+            host,
+            &book,
+            &made,
+            &tables,
+            registry_too.then_some((&bytes[..], &path, &next)),
+        );
         if saved.is_err() {
             // Back to where it was. If even that fails, the next start decides by the same rules.
             let _ = fs::remove_file(&next);
+            for (_, _, next) in &tables {
+                let _ = fs::remove_file(next);
+            }
             let _ = self.cut(host, book.past.good);
         }
         saved?;
@@ -1289,31 +1571,56 @@ impl Store {
         Ok(made)
     }
 
+    /// Prepare every file, record the request, see that nothing was edited meanwhile, and rename
+    /// the tables and then the registry into place.
     fn save(
         &self,
         host: &str,
         book: &Book,
         made: &[Change],
-        bytes: &[u8],
-        path: &Path,
-        next: &Path,
+        tables: &[(&Sheet, Vec<u8>, PathBuf)],
+        registry: Option<(&[u8], &Path, &Path)>,
     ) -> Result<(), Error> {
-        write_synced(next, bytes)?;
-        // A registry kept from other users of the machine stays kept from them.
-        let kept = fs::metadata(path).map_err(|e| io(path, e))?.permissions();
-        fs::set_permissions(next, kept).map_err(|e| io(next, e))?;
-        self.record(host, book.past.good, made)?;
-        if fs::read(path).map_err(|e| io(path, e))? != *book.read.bytes {
-            return Err(Error::Conflict(
-                "the registry file was edited while this was being saved, so nothing was changed. \
-                 Look again"
-                    .into(),
-            ));
+        let mut files: Vec<Prepared<'_>> = tables
+            .iter()
+            .map(|(sheet, bytes, next)| {
+                (
+                    &bytes[..],
+                    sheet.path.as_path(),
+                    next.as_path(),
+                    &sheet.read[..],
+                    "a table",
+                )
+            })
+            .collect();
+        if let Some((bytes, path, next)) = registry {
+            files.push((bytes, path, next, &book.read.bytes[..], "the registry file"));
         }
-        fs::rename(next, path).map_err(|e| io(path, e))?;
-        // Renamed: from here it has happened, and a folder that cannot be synced is only slower
-        // to reach the disk.
-        let _ = sync_dir(path.parent().unwrap_or(Path::new(".")));
+        for (bytes, path, next, ..) in &files {
+            write_synced(next, bytes)?;
+            // A file kept from other users of the machine stays kept from them.
+            let kept = fs::metadata(path).map_err(|e| io(path, e))?.permissions();
+            fs::set_permissions(next, kept).map_err(|e| io(next, e))?;
+        }
+        self.record(host, book.past.good, made)?;
+        // The registry is read again even when only a table changes: its table could be another.
+        let unchanged =
+            |path: &Path, read: &[u8]| fs::read(path).map_err(|e| io(path, e)).map(|b| b == read);
+        let registry_path = self.registry_file(host)?;
+        if !unchanged(&registry_path, &book.read.bytes)? {
+            return Err(edited("the registry file"));
+        }
+        for (_, path, _, read, what) in &files {
+            if !unchanged(path, read)? {
+                return Err(edited(what));
+            }
+        }
+        for (_, path, next, ..) in &files {
+            fs::rename(next, path).map_err(|e| io(path, e))?;
+            // Renamed: from here it has happened, and a folder that cannot be synced is only
+            // slower to reach the disk.
+            let _ = sync_dir(path.parent().unwrap_or(Path::new(".")));
+        }
         Ok(())
     }
 
@@ -1346,6 +1653,12 @@ impl Store {
             _ => Ok(()),
         }
     }
+}
+
+fn edited(what: &str) -> Error {
+    Error::Conflict(format!(
+        "{what} was edited while this was being saved, so nothing was changed. Look again"
+    ))
 }
 
 fn digest_of(bytes: &[u8]) -> String {
