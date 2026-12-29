@@ -658,14 +658,18 @@ impl Leaf {
 
 /// The file a table IRI names in a domain's folder, when it is one this console may write: a
 /// `urn:file:` path that stays inside the folder.
+///
+/// A `.` part names the folder it is in, so `urn:file:id.json` and `urn:file:./id.json` are one
+/// file, and one path here.
 fn table_file(iri: &str) -> Option<PathBuf> {
     let rest = iri.strip_prefix("urn:file:")?;
     let fine = !rest.is_empty()
         && !rest.starts_with('/')
         && rest
             .split('/')
-            .all(|part| !part.is_empty() && part != "." && part != ".." && !part.contains('\\'));
-    fine.then(|| PathBuf::from(rest))
+            .all(|part| !part.is_empty() && part != ".." && !part.contains('\\'));
+    let path: PathBuf = rest.split('/').filter(|part| *part != ".").collect();
+    (fine && path.components().next().is_some()).then_some(path)
 }
 
 /// The first part of `file`, below `dir`, that is a link, if one is.

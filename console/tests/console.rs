@@ -1663,7 +1663,8 @@ fn two_entries_that_name_one_table_share_one_file_and_say_so() {
     let mut value: Value = serde_json::from_slice(&std::fs::read(&registry).unwrap()).unwrap();
     value["namespaces"].as_array_mut().unwrap().push(json!({
         "prefix": "alt", "owner": "urn:cap:name:admin:alt", "strategy": "redirect",
-        "names": "exact", "table": "urn:file:id.names.json"}));
+        "names": "exact", "table": "urn:file:./id.names.json"}));
+    // Spelled another way, and the same file: compared by the path it names.
     std::fs::write(&registry, value.to_string()).unwrap();
     let plan = store
         .trial(HOST, &point("id/ann", "https://example.org/t"))
