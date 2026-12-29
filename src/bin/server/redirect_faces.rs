@@ -23,18 +23,16 @@
 //! strict faces for both rather than let one tenant's claim change another's answers.
 //!
 //! The registry is read here with `std::fs`, because a space resolves synchronously and the
-//! kernel's reads are not. It is re-parsed only when the file's length or modification time
-//! changes, so an edit takes effect on the next request, as it does for the endpoint.
+//! kernel's reads are not. The probe shares the endpoint's byte comparison, so even
+//! edits preserving both length and modification time take effect.
 
 use ikigai_core::{
     Description, Endpoint, Invocation, Representation, Request, Resolution, Result, Scope, Space,
     SpaceEntry, Verb,
 };
 use ikigai_name::registry::{Registry, Strategy};
-use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
+use std::sync::Arc;
 
 /// The IRI prefix the public document routes resolve under (see `routes`).
 const DOC_PREFIX: &str = "urn:name:doc:";
@@ -43,46 +41,14 @@ const DOC_PREFIX: &str = "urn:name:doc:";
 pub struct RedirectFaces {
     inner: Arc<dyn Space>,
     registries: Vec<PathBuf>,
-    parsed: Mutex<HashMap<PathBuf, Parsed>>,
-}
-
-/// One registry file as last read: the stamp it was read at, and what it held.
-struct Parsed {
-    stamp: (u64, Option<SystemTime>),
-    registry: Option<Arc<Registry>>,
 }
 
 impl RedirectFaces {
     /// Wrap `inner`, reading the registry files at `registries`: one per tenant, or the
     /// root's one for a server with no tenants.
     pub fn new(inner: Arc<dyn Space>, registries: Vec<PathBuf>) -> RedirectFaces {
-        RedirectFaces {
-            inner,
-            registries,
-            parsed: Mutex::new(HashMap::new()),
-        }
-    }
-
-    /// The registry at `file` as it stands now, or `None` if it cannot be read or parsed.
-    fn registry(&self, file: &PathBuf) -> Option<Arc<Registry>> {
-        let meta = std::fs::metadata(file).ok()?;
-        let stamp = (meta.len(), meta.modified().ok());
-        let mut parsed = self.parsed.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(held) = parsed.get(file).filter(|held| held.stamp == stamp) {
-            return held.registry.clone();
-        }
-        let registry = std::fs::read(file)
-            .ok()
-            .and_then(|bytes| Registry::from_json(&bytes).ok())
-            .map(Arc::new);
-        parsed.insert(
-            file.clone(),
-            Parsed {
-                stamp,
-                registry: registry.clone(),
-            },
-        );
-        registry
+        Registry::reserve_for_tenants(registries.len());
+        RedirectFaces { inner, registries }
     }
 
     /// Whether `name` is a public redirect in every registry that claims it, and in one
@@ -90,7 +56,10 @@ impl RedirectFaces {
     fn redirects(&self, name: &str) -> bool {
         let mut claimed = false;
         for file in &self.registries {
-            let Some(registry) = self.registry(file) else {
+            let Some(registry) = std::fs::read(file)
+                .ok()
+                .and_then(|bytes| Registry::cached(&bytes).ok())
+            else {
                 return false;
             };
             match registry.lookup(name) {

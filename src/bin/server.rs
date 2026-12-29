@@ -765,7 +765,7 @@ async fn check_site(dir: &std::path::Path, registry: &str, tenant: Option<&str>)
     // This face calls the loader before returning anything. Keep its refusal
     // intact, including the namespace and rule, rather than summarize it here.
     let loaded = kernel.issue(request, &capability).await?;
-    let registry = ikigai_name::registry::Registry::from_json(&loaded.bytes)
+    let registry = ikigai_name::registry::Registry::cached(&loaded.bytes)
         .map_err(|e| Error::Endpoint(format!("name: {e}")))?;
     for namespace in &registry.namespaces {
         let source = match &namespace.strategy {
@@ -834,7 +834,7 @@ async fn report_site(
             &Capability::scoped(scopes.clone()),
         )
         .await?;
-    let registry = ikigai_name::registry::Registry::from_json(&loaded.bytes)
+    let registry = ikigai_name::registry::Registry::cached(&loaded.bytes)
         .map_err(|e| Error::Endpoint(format!("name: {e}")))?;
     scopes.extend(
         registry

@@ -360,6 +360,35 @@ fn a_name_of_many_segments_is_served_at_its_depth() {
     );
 }
 
+#[test]
+fn a_same_size_edit_with_unchanged_mtime_reaches_negotiation_and_resolution() {
+    let server = Server::start();
+    let file = server.root.join("registry.json");
+    let modified = file.metadata().unwrap().modified().unwrap();
+    let accept = Some("application/rdf+xml");
+    assert_eq!(server.get("/moved", accept).status, 302);
+
+    // Swap the public redirect and a hosted prefix without changing file length.
+    let edited = REGISTRY
+        .replace(r#""prefix":"moved""#, r#""prefix":"other""#)
+        .replace(r#""prefix":"terms/""#, r#""prefix":"moved/""#);
+    assert_eq!(edited.len(), REGISTRY.len());
+    std::fs::write(&file, edited).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    assert_eq!(server.get("/moved", accept).status, 406);
+    let redirect = server.get("/other", accept);
+    assert_eq!(redirect.status, 302);
+    assert_eq!(
+        redirect.location.as_deref(),
+        Some("https://moved.example/ns")
+    );
+}
+
 /// Ledger #3774: a redirect carries no representation, so `Accept` has nothing to choose
 /// between and a redirect namespace answers its redirect whatever is asked for. Before
 /// this, the door negotiated against the two faces the document endpoint declares before

@@ -35,10 +35,10 @@ pub fn spawn(kernel: Arc<Kernel>, capabilities: Vec<Capability>, every: Duration
 async fn check_site(kernel: &Kernel, capability: &Capability) -> ikigai_core::Result<()> {
     let request = Request::new(Verb::Source, Iri::parse(REGISTRY_IRI).expect("valid IRI"));
     let repr = kernel.issue(request, capability).await?;
-    let registry = Registry::from_json(&repr.bytes).map_err(|e| {
+    let registry = Registry::cached(&repr.bytes).map_err(|e| {
         ikigai_core::Error::Endpoint(format!("name: {REGISTRY_IRI} is not a valid registry: {e}"))
     })?;
-    for namespace in registry.namespaces {
+    for namespace in &registry.namespaces {
         if !matches!(namespace.strategy, Strategy::Redirect { .. }) {
             continue;
         }

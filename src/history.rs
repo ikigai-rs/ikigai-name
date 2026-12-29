@@ -158,9 +158,12 @@ pub(crate) async fn read_as_of(
 }
 
 /// The registry as it stood at `at`.
-pub(crate) async fn load_as_of(inv: &Invocation<'_>, at: &AsOf) -> Result<Registry> {
+pub(crate) async fn load_as_of(
+    inv: &Invocation<'_>,
+    at: &AsOf,
+) -> Result<std::sync::Arc<Registry>> {
     let repr = read_as_of(inv, REGISTRY_IRI, at).await?;
-    Registry::from_json(&repr.bytes).map_err(|e| {
+    Registry::cached(&repr.bytes).map_err(|e| {
         Error::Endpoint(format!(
             "name: {REGISTRY_IRI} as of {at} is not a valid registry: {e}"
         ))
