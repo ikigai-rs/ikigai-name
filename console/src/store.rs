@@ -78,7 +78,7 @@ pub enum Answer {
     /// It is set up in the registry in a way this console shows and does not change: a document
     /// served from here, a mirror, or rules.
     Managed {
-        /// How, in a word: `hosted`, `mirror`, `rules`.
+        /// How, in a word: `hosted`, `mirror`, `rules`, `table`.
         how: String,
     },
 }
@@ -416,6 +416,13 @@ fn answer_of(entry: &Value) -> Answer {
                 .get("rules")
                 .and_then(Value::as_array)
                 .is_some_and(|r| !r.is_empty());
+            // A table gives each name under this one an answer of its own, retired ones too, so
+            // to write over it here would bring those back (ledger #5412).
+            if entry.get("table").is_some() || entry.get("names").is_some() {
+                return Answer::Managed {
+                    how: "table".into(),
+                };
+            }
             if ruled || entry.get("head").is_some() || entry.get("recovery").is_some() {
                 return Answer::Managed {
                     how: "rules".into(),
@@ -1174,6 +1181,11 @@ impl Store {
         if !found.public {
             return Ok(Resolved::Private { by });
         }
+        let entry = book.entry(&by).map(answer_of);
+        // Its table decides, before its address does, and this console does not read tables.
+        if matches!(&entry, Some(Answer::Managed { how }) if how == "table") {
+            return Ok(Resolved::Elsewhere { by });
+        }
         let answer = match found.redirection(path) {
             Some(to) => {
                 let status = to.status.code();
@@ -1185,7 +1197,7 @@ impl Store {
                     Err(_) => return Ok(Resolved::Broken { by }),
                 }
             }
-            None => match book.entry(&by).map(answer_of) {
+            None => match entry {
                 Some(Answer::Retired { reason }) => Answer::Retired { reason },
                 // A document, a mirror or another resolver: only the server knows whether it
                 // has this name.

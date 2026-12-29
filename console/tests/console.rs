@@ -181,6 +181,42 @@ fn a_registry_set_up_by_hand_is_read_and_its_other_entries_are_kept() {
     assert!(matches!(refused, Err(Error::Conflict(_))), "{refused:?}");
 }
 
+/// A table retires names of its own. Neither writing over the entry that names it nor giving one
+/// of its names an entry here may bring those back (ledger #5412).
+#[test]
+fn an_entry_with_a_table_of_names_is_left_alone() {
+    let dir = dir();
+    let at = dir.0.join("domain").join(HOST);
+    std::fs::create_dir_all(&at).unwrap();
+    let before = json!({"namespaces": [
+        {"prefix": "id", "owner": "urn:cap:name:admin:id", "strategy": "redirect",
+         "target": "https://example.org/", "table": "urn:file:names.json", "names": "exact"}
+    ]})
+    .to_string();
+    std::fs::write(at.join("registry.json"), &before).unwrap();
+    let store = Store::open(&dir.0).unwrap();
+    for change in [
+        point("id", "https://example.org/new"),
+        retire("id", "gone"),
+        point("id/old", "https://example.org/old"),
+    ] {
+        let refused = store.commit(HOST, &[change], AT, "test");
+        assert!(matches!(refused, Err(Error::Conflict(_))), "{refused:?}");
+    }
+    let now = std::fs::read_to_string(at.join("registry.json")).unwrap();
+    assert_eq!(now, before);
+    // What the table says is not guessed at.
+    assert!(matches!(
+        store.resolve(HOST, "id/old").unwrap(),
+        Resolved::Elsewhere { by } if by == "id"
+    ));
+    // A name elsewhere is added, and the table stays.
+    let other = [point("idea/x", "https://example.org/x")];
+    store.commit(HOST, &other, AT, "test").unwrap();
+    let kept = store.registry(HOST).unwrap();
+    assert_eq!(kept["namespaces"][0]["table"], "urn:file:names.json");
+}
+
 #[test]
 fn a_retired_name_is_never_used_again_and_undo_brings_back_its_own_answer() {
     let dir = dir();

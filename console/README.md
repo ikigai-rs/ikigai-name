@@ -70,7 +70,7 @@ DIR/console/{host}/change.jsonl     its history, one change a line
 
 Point the resolver at a domain with `--tenant {host}=DIR/domain/{host}`. The registry is the
 resolver's own format, so a domain set up by hand appears in the console, and entries the console
-does not manage (a hosted vocabulary, rewrite rules) are shown and left alone.
+does not manage (a hosted vocabulary, rewrite rules, a table of names) are shown and left alone.
 
 A resolver started with `--cache-files` reads a changed registry only after a restart.
 
