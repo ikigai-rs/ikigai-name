@@ -140,6 +140,15 @@ struct Saving {
 
 thread_local! {
     static FAIL_RENAME: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    static BEFORE_COMPARE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// For tests: `then` runs once in the next save on this thread, after the request is recorded
+/// and before its files are compared with what was read, as an edit by hand made just then.
+#[doc(hidden)]
+pub fn before_compare(then: impl FnOnce() + 'static) {
+    BEFORE_COMPARE.with(|b| *b.borrow_mut() = Some(Box::new(then)));
 }
 
 /// For tests: the rename of the `n`th file of the next save on this thread fails, as it does on
@@ -2026,6 +2035,9 @@ impl Store {
             serde_json::to_vec(saving).map_err(|e| (Error::Endpoint(e.to_string()), false))?;
         whole(write_synced(&manifest, &list))?;
         whole(self.record(host, book.past.good, made))?;
+        if let Some(then) = BEFORE_COMPARE.with(|b| b.borrow_mut().take()) {
+            then();
+        }
         // The registry is read again even when only a table changes: its table could be another.
         let unchanged =
             |path: &Path, read: &[u8]| fs::read(path).map_err(|e| io(path, e)).map(|b| b == read);

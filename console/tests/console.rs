@@ -2001,3 +2001,52 @@ fn a_trial_says_what_a_name_with_no_row_answers_today() {
         );
     }
 }
+
+#[test]
+fn a_table_edited_after_it_was_read_is_compared_before_its_rename_and_nothing_is_left() {
+    let dir = dir();
+    let (store, _, table) = tabled(&dir);
+    let log = dir.0.join("console").join(HOST).join("change.jsonl");
+    let hand = String::from_utf8(std::fs::read(&table).unwrap())
+        .unwrap()
+        .replace("org/ann", "org/hand");
+    let (path, edit) = (table.clone(), hand.clone());
+    ikigai_name_console::store::before_compare(move || std::fs::write(path, edit).unwrap());
+    let err = store
+        .commit(HOST, &[point("id/ann", "https://example.org/new")], AT, "t")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("a table was edited"), "{err}");
+    assert_eq!(std::fs::read_to_string(&table).unwrap(), hand);
+    assert!(store.changes(HOST).unwrap().is_empty());
+    assert_eq!(std::fs::read(&log).map(|b| b.len()).unwrap_or(0), 0);
+    assert!(left_behind(&dir).is_empty(), "{:?}", left_behind(&dir));
+}
+
+#[test]
+fn a_table_outside_the_folder_is_never_read_or_written() {
+    let dir = dir();
+    let at = dir.0.join("domain").join(HOST);
+    std::fs::create_dir_all(&at).unwrap();
+    let outside = dir.0.join("domain").join("out.json");
+    let rows = r#"{"rows":[{"name":"ann","target":"https://example.org/ann"}]}"#;
+    std::fs::write(&outside, rows).unwrap();
+    std::fs::write(
+        at.join("registry.json"),
+        json!({"namespaces": [
+            {"prefix": "id", "owner": "urn:cap:name:admin:id", "strategy": "redirect",
+             "names": "exact", "table": "urn:file:../out.json"}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    let store = Store::open(&dir.0).unwrap();
+    // Either the registry is refused whole or the table is left alone: no row of it is a name.
+    if let Ok(rows) = store.rows(HOST) {
+        assert!(rows.iter().all(|r| r.name != "id/ann"), "{rows:?}");
+    }
+    assert!(store
+        .commit(HOST, &[point("id/ann", "https://example.org/x")], AT, "t")
+        .is_err());
+    assert_eq!(std::fs::read_to_string(&outside).unwrap(), rows);
+}
