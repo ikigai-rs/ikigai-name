@@ -1857,3 +1857,32 @@ fn a_crash_after_the_first_rename_and_a_hand_edit_keep_the_record_of_what_change
     assert!(left_behind(&dir).is_empty(), "{:?}", left_behind(&dir));
     assert!(std::fs::read_to_string(&log).unwrap().lines().count() == 1);
 }
+
+#[test]
+fn a_trial_counts_every_name_asked_for_and_lists_the_first_hundred() {
+    let dir = dir();
+    let (store, _) = over(&dir);
+    store
+        .commit(HOST, &[point("id/a", "https://example.org/a")], AT, "t")
+        .unwrap();
+    let seen = dir.0.join("domain").join(HOST).join("seen");
+    std::fs::create_dir_all(&seen).unwrap();
+    let names: Vec<String> = (0..250).map(|n| format!("/id/a/{n:03}")).collect();
+    std::fs::write(
+        seen.join("id.2026-12.json"),
+        json!({ "names": names }).to_string(),
+    )
+    .unwrap();
+    let plan = store
+        .trial(HOST, &point("id/a", "https://example.org/b"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(plan.asked_count, 250);
+    assert_eq!(plan.asked.len(), ikigai_name_console::store::MAX_ASKED);
+    assert_eq!(plan.asked[0], "id/a/000");
+    assert!(
+        plan.warnings.iter().any(|w| w.contains("250 names")),
+        "{:?}",
+        plan.warnings
+    );
+}

@@ -55,6 +55,8 @@ pub const MAX_TARGET: usize = 2048;
 pub const MAX_REASON: usize = 300;
 /// The most changes one request makes.
 pub const MAX_BATCH: usize = 1000;
+/// The most names a trial lists of those people already asked for; it counts them all.
+pub const MAX_ASKED: usize = 100;
 /// What a name answers with unless it says otherwise: 303, "see this other page about it".
 pub const DEFAULT_STATUS: u16 = 303;
 /// The statuses a name may answer with, and what each means to someone choosing.
@@ -257,8 +259,10 @@ pub struct Plan {
     /// What the person should know before saying yes.
     pub warnings: Vec<String>,
     /// The names people already asked for (the resolver's `seen/` sets, `--count-names`) that
-    /// would answer differently, sorted; filled by a trial only.
+    /// would answer differently, sorted, the first [`MAX_ASKED`] of them; filled by a trial only.
     pub asked: Vec<String>,
+    /// How many names people already asked for would answer differently, all of them.
+    pub asked_count: usize,
     /// The other names this change changes too: the same row under another entry that names the
     /// same table.
     pub also: Vec<String>,
@@ -828,6 +832,7 @@ impl Book {
                         undoes: Some(id),
                         warnings: Vec::new(),
                         asked: Vec::new(),
+                        asked_count: 0,
                         also: Vec::new(),
                     });
                 }
@@ -992,6 +997,7 @@ impl Book {
             undoes,
             warnings,
             asked: Vec::new(),
+            asked_count: 0,
             also,
         })
     }
@@ -1700,13 +1706,17 @@ impl Store {
         // A row answers for its own name; an entry for every name below it too.
         let row = book.sheet_of(&plan.name).is_some();
         let below = format!("{}/", plan.name);
-        plan.asked = self
-            .asked(host)?
-            .into_iter()
-            .filter(|n| *n == plan.name || (!row && n.starts_with(&below)))
-            .collect();
+        let mut count = 0;
+        for name in self.asked(host)? {
+            if name == plan.name || (!row && name.starts_with(&below)) {
+                count += 1;
+                if plan.asked.len() < MAX_ASKED {
+                    plan.asked.push(name);
+                }
+            }
+        }
+        plan.asked_count = count;
         if let Some(first) = plan.asked.first() {
-            let count = plan.asked.len();
             plan.warnings.push(if count == 1 {
                 format!("People have asked for {first}, and it would answer differently.")
             } else {
