@@ -540,7 +540,7 @@ fn point_form(host: &str, asked: &Asked, label: &str, fixed: &str) -> Node {
             "Name",
             "text",
             &asked.name,
-            &format!("Two parts, such as id/brian. It will be https://{host}/ plus this."),
+            &format!("Two parts or more, such as id/brian. It will be https://{host}/ plus this."),
             asked.error("name"),
         ));
     } else {
