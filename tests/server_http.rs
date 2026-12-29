@@ -43,6 +43,9 @@ const REGISTRY: &str = r#"{"namespaces":[
   {"prefix":"urn:urnid:hidden:","owner":"urn:cap:name:admin:hidden","strategy":"hosted","source":"urn:file:vocab/core.ttl","public":false},
   {"prefix":"moved","owner":"urn:cap:name:admin:moved","strategy":"redirect","target":"https://moved.example/ns",
    "rules":[{"match":"{x}","target":"https://new.example/{x}","status":301}]},
+  {"prefix":"catalog","owner":"urn:cap:name:admin:catalog","strategy":"redirect","target":"https://new.example/catalog",
+   "rules":[{"match":"item/{year}/{id}","target":"https://new.example/items/{id}?year={year}"},
+            {"match":"docs/{rest*}","target":"https://new.example/manual/{rest}","status":308}]},
   {"prefix":"seeother","owner":"urn:cap:name:admin:seeother","strategy":"redirect","target":"https://seeother.example/","status":303},
   {"prefix":"quietly","owner":"urn:cap:name:admin:quietly","strategy":"redirect","target":"https://quietly.example/","public":false},
   {"prefix":"gone","owner":"urn:cap:name:admin:gone","strategy":"retired","reason":"withdrawn in 2024"}
@@ -304,6 +307,57 @@ fn a_redirect_answers_its_status_and_a_retired_namespace_is_gone() {
     assert_eq!(page.status, 410, "{}", page.body);
     // An unclaimed name stays a 404: retired is "was here", not "never was".
     assert_eq!(server.get("/nobody/core", None).status, 404);
+}
+
+/// Ledger #5411: a name of three segments or more is served as one of two is. The server had
+/// no route for it, so it was a `404` even where its namespace had a rule for it.
+#[test]
+fn a_name_of_many_segments_is_served_at_its_depth() {
+    let server = Server::start();
+    let deepest = format!("/catalog/docs{}", "/x".repeat(14));
+    let manual = format!("https://new.example/manual{}", "/x".repeat(14));
+    for (target, status, location) in [
+        (
+            "/catalog/item/2019/42",
+            302,
+            "https://new.example/items/42?year=2019",
+        ),
+        (
+            "/catalog/docs/setup/linux",
+            308,
+            "https://new.example/manual/setup/linux",
+        ),
+        ("/catalog/no/rule/here", 302, "https://new.example/catalog"),
+        // 16 segments, the most this server routes.
+        (deepest.as_str(), 308, manual.as_str()),
+    ] {
+        let got = server.get(target, None);
+        assert_eq!(got.status, status, "{target}: {}", got.body);
+        assert_eq!(got.location.as_deref(), Some(location), "{target}");
+    }
+    assert_eq!(server.get(&format!("{deepest}/x"), None).status, 404);
+
+    // The other strategies answer at depth what they answer at two.
+    let hosted = server.get("/resmud/core/a/b", None);
+    assert_eq!(hosted.status, 200, "{}", hosted.body);
+    assert_eq!(hosted.media(), "text/turtle");
+    assert_eq!(server.get("/exact/core/a/b", None).status, 404);
+    assert_eq!(server.get("/gone/a/b/c", None).status, 410);
+    assert_eq!(server.get("/quietly/a/b/c", None).status, 404);
+    assert_eq!(server.get("/nobody/a/b/c", None).status, 404);
+
+    // A target's shape stays the rule's: neither an encoded separator nor a dot segment
+    // reaches it as a path of its own.
+    let encoded = server.get("/catalog/item/2019/a%2Fb", None);
+    assert_ne!(
+        encoded.location.as_deref(),
+        Some("https://new.example/items/a/b?year=2019")
+    );
+    let dots = server.get("/catalog/docs/%2E%2E/%2E%2E/secret", None);
+    assert!(
+        !dots.location.unwrap_or_default().contains(".."),
+        "no dot segment in a target"
+    );
 }
 
 /// Ledger #3774: a redirect carries no representation, so `Accept` has nothing to choose
