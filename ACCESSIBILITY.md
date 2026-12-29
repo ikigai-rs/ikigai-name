@@ -170,7 +170,10 @@ The names console is a program of its own and has its own statement:
 - **The standalone server's terminal text** (`src/bin/server.rs`, `src/bin/server/git.rs`): its usage
   text, a startup line saying where it listens, what it may read, which tenants it answers for,
   whether it counts names and how often it reads repositories, refusals starting
-  `ikigai-name-server:`, with `--count-names` a line for each flush that failed or dropped names, and
+  `ikigai-name-server:`, with `--count-names` a line for each flush that failed or dropped names,
+  with `--count-visits` a startup line `counting visits every 60s in seen/visits/` and a line
+  `visits: …` for each flush that failed, naming the file and why (`… is not a file of visits, so it
+  is left as it is: unknown field …`), and
   with `--git` a refresh's line whenever a namespace's answer changes. The webhook's refusals are
   sentences too (`name: this push has no signature that verifies for that namespace; ...`), and they
   are the same whether or not the namespace exists. With `--check`, success is a silent zero

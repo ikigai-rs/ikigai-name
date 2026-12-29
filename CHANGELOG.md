@@ -2,6 +2,14 @@
 
 ## Unreleased (0.11.0)
 
+- `ikigai-name-server --count-visits` (ledger #5421, off by default): a number of visits for
+  each name for each month, and nothing about the visitor, in `seen/visits/{prefix}.{yyyy-mm}.json`
+  (`month`, `since`, `visits`; any other field is refused). Counted where the HTTP answer
+  leaves, so a cached answer counts: a `GET` answered 200, 304 or 3xx for a public name, under
+  the name the registry holds (a hosted document, or else the entry's prefix). Not a `HEAD`, an
+  error, the server's own pages, or a request whose `User-Agent` is exactly `ikigai-name-probe`.
+  The sets in `seen/` are unchanged. `--flush-every` now also applies to it.
+
 - **Breaking** (library): `Strategy::Redirect` gains `table` and `names`; `Redirection`
   gains `row`; `Limits` gains `max_table_bytes`; `Resolution` gains `row`; `ClaimError`
   gains `BadTable`. Code that builds or matches these exhaustively must name the new

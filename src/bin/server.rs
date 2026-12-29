@@ -106,6 +106,8 @@ mod redirect_faces;
 #[cfg(feature = "git")]
 #[path = "server/target_health.rs"]
 mod target_health;
+#[path = "server/visits.rs"]
+mod visits;
 
 /// What this host was told to do. Flags and a config root only — no environment
 /// variables, which are the banned third channel.
@@ -119,6 +121,7 @@ struct Options {
     report_as: String,
     tenants: Vec<String>,
     count_names: bool,
+    count_visits: bool,
     flush_every: Option<u64>,
     #[cfg_attr(not(feature = "git"), allow(dead_code))]
     target_health_every: Option<u64>,
@@ -165,8 +168,12 @@ fn usage() -> ! {
                             (default: one set of namespaces in --root, for any host)\n  \
            --count-names    count the distinct names each namespace resolves per\n                   \
                             month, in seen/ under --root or each tenant's directory\n  \
+           --count-visits   count the visits to each name per month (a GET answered\n                   \
+                            200, 304 or 3xx, robots included), in seen/visits/; nothing\n                   \
+                            about the visitor is kept\n  \
            --flush-every SECONDS\n                   \
-                            with --count-names, how often to store them (default 60)\n  \
+                            with --count-names or --count-visits, how often to store\n                   \
+                            them (default 60)\n  \
            --target-health-every SECONDS\n                   \
                             check redirect target bases at startup and this often\n                   \
                             (needs a build with the git feature)\n  \
@@ -203,6 +210,7 @@ fn options() -> Options {
     let mut tenants = Vec::new();
     let mut count_names = false;
     let mut flush_every = None;
+    let mut count_visits = false;
     let mut target_health_every = None;
     let mut target_health_net = Vec::new();
     let mut git = false;
@@ -227,6 +235,7 @@ fn options() -> Options {
             "--as" => report_as = value(),
             "--tenant" => tenants.push(value()),
             "--count-names" => count_names = true,
+            "--count-visits" => count_visits = true,
             "--flush-every" => {
                 let seconds = value();
                 match seconds.parse() {
@@ -294,8 +303,8 @@ fn options() -> Options {
         eprintln!("ikigai-name-server: `{listen}` is not an address: {e}");
         std::process::exit(2)
     });
-    if flush_every.is_some() && !count_names {
-        eprintln!("ikigai-name-server: --flush-every needs --count-names");
+    if flush_every.is_some() && !count_names && !count_visits {
+        eprintln!("ikigai-name-server: --flush-every needs --count-names or --count-visits");
         std::process::exit(2)
     }
     if !git && (git_every.is_some() || secrets.is_some() || !git_forges.is_empty()) {
@@ -343,6 +352,7 @@ fn options() -> Options {
         report_as,
         tenants,
         count_names,
+        count_visits,
         flush_every,
         target_health_every,
         target_health_net,
@@ -1191,7 +1201,7 @@ async fn run(options: Options) -> std::io::Result<()> {
     #[cfg(not(feature = "git"))]
     let repositories = String::new();
 
-    let access = match (options.count_names, options.git) {
+    let access = match (options.count_names || options.count_visits, options.git) {
         (true, true) => "read-only but for seen/ and git/",
         (true, false) => "read-only but for seen/",
         (false, true) => "read-only but for git/",
@@ -1252,5 +1262,33 @@ async fn run(options: Options) -> std::io::Result<()> {
         jailed,
         if options.cache_files { "on" } else { "off" }
     );
-    ikigai_web::serve_with(kernel, cap_fn, options.listen, config).await
+    if !options.count_visits {
+        return ikigai_web::serve_with(kernel, cap_fn, options.listen, config).await;
+    }
+    // `--count-visits`: the door listens on loopback, and the front counts what it answers.
+    let door = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let inner = door.local_addr()?;
+    let front_config = config.clone();
+    tokio::spawn(async move {
+        if let Err(e) = ikigai_web::serve_with_listener(kernel, cap_fn, door, config).await {
+            eprintln!("ikigai-name-server: the door stopped: {e}");
+            std::process::exit(1)
+        }
+    });
+    let counter = Arc::new(visits::Visits::new(
+        root.clone(),
+        tenants.clone(),
+        options.registry.clone(),
+    ));
+    visits::spawn_flushes(
+        counter.clone(),
+        Duration::from_secs(options.flush_every.unwrap_or(FLUSH_EVERY_SECONDS)),
+    );
+    eprintln!(
+        "ikigai-name-server: counting visits every {}s in {}/",
+        options.flush_every.unwrap_or(FLUSH_EVERY_SECONDS),
+        visits::VISITS_DIR
+    );
+    let listener = tokio::net::TcpListener::bind(options.listen).await?;
+    visits::front(listener, inner, front_config, counter).await
 }

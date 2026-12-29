@@ -11,6 +11,12 @@
 //! name is what was asked for, not who asked. The stored set has nowhere to put
 //! anything else, and reading a stored set refuses a field it does not name.
 //!
+//! A set says which names were asked for in a month, not how often: a second visit
+//! changes nothing, and a cached answer never reaches this module. The number of visits
+//! for each name is kept by the standalone server instead, where the HTTP answer leaves
+//! (`--count-visits`, in `seen/visits/`), under the same rule: the month, the name the
+//! registry holds, and the number, and nothing about the visitor.
+//!
 //! ## The resolution path only touches memory
 //!
 //! Resolving a name adds it to a buffer in the space and awaits nothing, so a slow

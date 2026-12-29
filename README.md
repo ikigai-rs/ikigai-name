@@ -1047,6 +1047,41 @@ holds the only write scope in the process, on that directory alone, and no reque
 holds it. Without the flag the server has no clock, makes no directory, and is exactly
 the read-only server it was.
 
+### Visits, in the standalone server (`--count-visits`)
+
+`--count-visits` (ledger #5421, off by default) keeps **a number of visits for each name for
+each month, and nothing about the visitor**. A visit is one `GET` answered 200, 304 or 3xx
+for a name under a public namespace, whether the kernel answered it from its cache or not.
+A `HEAD`, an error, and the server's own pages (`/-/…`) are not visits. The numbers are
+visits, including robots: nothing here tells a person from a program.
+
+- **Counted where the answer leaves.** The kernel answers a cached name without running the
+  endpoint, so the count is made in the server, after the answer. The HTTP door has no hook
+  that sees the status of its answer, so with this option it listens on a loopback port and
+  a front in the same process takes the public connections, passes each request on, notes
+  the visit and writes the answer back unchanged, one request per connection. Without the
+  option there is no front.
+- **Under a name the registry holds.** The hosted document's name when the path is one of
+  the entry's `documents`, and otherwise the entry's own prefix: a visit to
+  `/id/ann/anything` counts for `id/ann` when `id/ann` is the entry. Nothing a visitor typed
+  is kept, and the store cannot grow past the registry.
+- **Our own daily check is not counted.** A request whose `User-Agent` is exactly
+  `ikigai-name-probe` is not a visit. The header is compared and never kept.
+- **What is stored.** One file per namespace per month, `seen/visits/{prefix}.{yyyy-mm}.json`
+  under `--root` or the tenant's directory, holding the month, the date counting began, and
+  each name's number: `{"month":"2026-12","since":"2026-12-29","visits":{"id/ann":5}}`. No
+  address, referrer, browser or time of day, and no daily numbers. A stored file with any
+  other field is refused and left as it is, and the log says so.
+- **What a crash can lose.** Visits are buffered in memory and stored on the `--flush-every`
+  timer (60 seconds by default): each file is read, added to, written beside, and renamed
+  over the old one only if it still holds the bytes that were read. A crash loses the visits
+  since the last flush that succeeded and never leaves a half-written file.
+- **Upgrade.** The sets in `seen/` do not change, and the active-name counts keep their
+  meaning. An older binary does not read `seen/visits/`.
+- **Cost.** Measured on a debug build, 1,000 sequential `GET`s for one cached name, one
+  connection each: 141 µs per answer without the option, 228 µs with it, the extra loopback
+  connection being most of the difference.
+
 **The counts are not routed.** Their reader is an administrator, and this server has
 no authenticated transport, the same reason administration is absent. On the server,
 print a month's stored counts through the kernel:
@@ -1173,7 +1208,8 @@ feature adds the secret store, an HTTP client and the validator, and nothing els
 | `--cache-files` | off | cache file reads; see [Cacheability](#cacheability) |
 | `--tenant HOST` | none | answer for `HOST` from `--root/HOST`, and refuse any host not named; repeatable. See [Tenants by host](#tenants-by-host) |
 | `--count-names` | off | count the distinct names each namespace resolves per month. See [Active names](#in-the-standalone-server) |
-| `--flush-every SECONDS` | `60` | with `--count-names`, how often to store them |
+| `--count-visits` | off | count the visits to each name per month, robots included, and nothing about the visitor. See [Visits](#visits-in-the-standalone-server---count-visits) |
+| `--flush-every SECONDS` | `60` | with `--count-names` or `--count-visits`, how often to store them |
 | `--git` | off | serve namespaces from git repositories; needs a build with the `git` feature. See [In the standalone server](#repositories-in-the-standalone-server) |
 | `--git-every SECONDS` | `900` | with `--git`, how often to read them if no webhook says to |
 | `--secrets DIR` | the system's store | with `--git`, a directory holding tokens and webhook keys, outside `--root` |
