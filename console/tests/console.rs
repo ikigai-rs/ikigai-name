@@ -261,6 +261,36 @@ fn a_repeated_write_changes_nothing_and_a_list_is_made_whole_or_not_at_all() {
 }
 
 #[test]
+fn a_name_may_have_as_many_parts_as_the_resolver_routes() {
+    let dir = dir();
+    let (store, _) = over(&dir);
+    let most = "a/b/c/d/e/f/g/h/i/j/k/l/m/n/o/p";
+    for name in ["report/2026/spring", most] {
+        let to = "https://example.org/there";
+        store.commit(HOST, &[point(name, to)], AT, "test").unwrap();
+        assert!(
+            matches!(
+                store.resolve(HOST, name).unwrap(),
+                Resolved::Answers { by, answer: Answer::Live { target, .. } }
+                    if by == name && target == to
+            ),
+            "{name}"
+        );
+    }
+    // The server has no route for one part more, whatever would answer for it.
+    assert!(matches!(
+        store.resolve(HOST, &format!("{most}/q")).unwrap(),
+        Resolved::Nothing
+    ));
+    // A name answers for everything below it, so one inside another is refused.
+    let refused = store
+        .trial(HOST, &point("report/2026", "https://example.org/"))
+        .unwrap()
+        .unwrap_err();
+    assert!(refused.sentence.contains("report/2026/spring"));
+}
+
+#[test]
 fn names_that_would_answer_for_each_other_are_refused_in_words() {
     let dir = dir();
     let (store, _) = over(&dir);
@@ -270,7 +300,7 @@ fn names_that_would_answer_for_each_other_are_refused_in_words() {
     for name in [
         "id/a/b",
         "id",
-        "id/x/y",
+        "a/b/c/d/e/f/g/h/i/j/k/l/m/n/o/p/q",
         "../x",
         "id//b",
         "id/a b",

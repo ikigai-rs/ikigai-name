@@ -34,9 +34,9 @@ use rustix::fs::{flock, FlockOperation};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-/// The parts a name has, which is what the resolver's server routes: a longer name would be
-/// saved and answer 404.
-pub const MAX_SEGMENTS: usize = 2;
+/// The most parts a name has, which is what the resolver's server routes: a longer name would
+/// be saved and answer 404.
+pub const MAX_SEGMENTS: usize = 16;
 /// The longest name, in characters.
 pub const MAX_NAME: usize = 200;
 /// The longest address a name points at.
@@ -335,13 +335,13 @@ pub fn name(raw: &str, host: &str) -> Result<String, Problem> {
     if parts.len() < 2 {
         return Err(Problem::wrong(
             "name",
-            format!("a name has two parts, such as id/brian, and {bare} has one"),
+            format!("a name has two parts or more, such as id/brian, and {bare} has one"),
         ));
     }
     if parts.len() > MAX_SEGMENTS {
         return Err(Problem::wrong(
             "name",
-            format!("a name has two parts, such as id/brian, and {bare} has more"),
+            format!("a name has at most {MAX_SEGMENTS} parts, and {bare} has more"),
         ));
     }
     let fine = |part: &&str| {

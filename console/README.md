@@ -57,7 +57,9 @@ curl -X POST -H 'content-type: application/json' -d '{"undo": 1}' "$N/change"
 - **Lists come a page at a time.** 100 unless you send `limit` (1000 at most). `next` is the
   address of the rest, and null at the end.
 - **Refusals name the field** and say what to send. A body with a field nobody reads is refused.
-- **A name has two parts**, such as `id/ann`, because that is what the resolver's server answers.
+- **A name has two parts or more**, such as `id/ann` or `report/2026/spring`, and at most 16, which
+  is what the resolver's server answers. A name answers for everything below it, so `id/ann` and
+  `id/ann/cv` cannot both be names.
 - **A domain that is not yours** answers exactly what a domain nobody added answers: 404.
 
 ## Where it keeps things

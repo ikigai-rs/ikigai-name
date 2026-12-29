@@ -14,6 +14,7 @@
   API over the registry file the resolver serves, with a history, a trial of each change, and
   undo. It is a separate, unpublished crate (`ikigai-name-console`), it opens only on this
   machine until it has sign-in, and nothing in this crate changes.
+- The console takes names of up to 16 parts, as the server now serves them; it stopped at two.
 
 ## 0.10.1
 
