@@ -152,6 +152,8 @@ pub struct Poll {
     pub cache_files: bool,
     /// The `--tenant` hosts, which every snapshot holds as they are.
     pub fixed: Vec<String>,
+    /// Whether names are counted: a domain that stops being served is flushed first.
+    pub count_names: bool,
 }
 
 /// Read the set every [`POLL`], for as long as the server runs.
@@ -159,10 +161,11 @@ pub fn spawn(poll: Poll) {
     tokio::spawn(async move {
         let mut admissions = 0u64;
         let mut said: HashMap<String, String> = HashMap::new();
+        let mut accepted = false;
         let mut ticks = tokio::time::interval(POLL);
         loop {
             ticks.tick().await;
-            poll.once(&mut admissions, &mut said).await;
+            poll.once(&mut admissions, &mut said, &mut accepted).await;
         }
     });
 }
@@ -176,7 +179,12 @@ impl Poll {
         }
     }
 
-    async fn once(&self, admissions: &mut u64, said: &mut HashMap<String, String>) {
+    async fn once(
+        &self,
+        admissions: &mut u64,
+        said: &mut HashMap<String, String>,
+        accepted: &mut bool,
+    ) {
         let started = Instant::now();
         let request = Request::new(Verb::Source, Iri::parse(DOMAINS_IRI).expect("a valid IRI"));
         let set = match self
@@ -188,44 +196,55 @@ impl Poll {
         {
             Ok(set) => {
                 said.remove("set");
+                *accepted = true;
                 set
             }
             Err(e) => {
-                Self::say(
-                    said,
-                    "set",
-                    format!("the domain set was refused, so the last one accepted stays: {e}"),
-                );
+                let line = if *accepted {
+                    format!("the domain set was refused, so the last one accepted stays: {e}")
+                } else {
+                    format!(
+                        "the domain set was refused, and none was accepted since this server \
+                         started, so no domain in it is served (each answers 421) until it is \
+                         fixed: {e}"
+                    )
+                };
+                Self::say(said, "set", line);
                 return;
             }
         };
         let current = snapshot(&self.shared);
         let mut hosts = BTreeMap::new();
         let mut refused = BTreeMap::new();
+        let keep = |held: &Host| Host {
+            dir: held.dir.clone(),
+            jail: held.jail.clone(),
+            scopes: held.scopes.clone(),
+        };
+        // Everything already served that stays first, whatever its name sorts as, so a
+        // new domain is compared with every one of them and the one served wins.
         for name in &self.fixed {
-            let held = &current.hosts[name];
-            hosts.insert(
-                name.clone(),
-                Host {
-                    dir: held.dir.clone(),
-                    jail: held.jail.clone(),
-                    scopes: held.scopes.clone(),
-                },
-            );
+            hosts.insert(name.clone(), keep(&current.hosts[name]));
         }
         for name in set.live() {
             if hosts.contains_key(name) {
                 continue;
             }
-            if let Some(held) = current.hosts.get(name) {
-                hosts.insert(
-                    name.to_string(),
-                    Host {
-                        dir: held.dir.clone(),
-                        jail: held.jail.clone(),
-                        scopes: held.scopes.clone(),
-                    },
-                );
+            let Some(held) = current.hosts.get(name) else {
+                continue;
+            };
+            // Suspended and live again between two reads (a new `since`), or its
+            // directory gone: admitted afresh, or refused, below.
+            if set.since(name) == current.set.since(name) && held.dir.is_dir() {
+                hosts.insert(name.to_string(), keep(held));
+            }
+        }
+        // Then the new ones, earliest `since` first, so after a restart the domain that
+        // went live first wins as far as the set says.
+        let mut new: Vec<&str> = set.live().filter(|n| !hosts.contains_key(*n)).collect();
+        new.sort_by_key(|n| (set.since(n).unwrap_or_default().to_string(), n.to_string()));
+        for name in new {
+            if self.fixed.iter().any(|f| f == name) {
                 continue;
             }
             match self.admit(name, &hosts).await {
@@ -251,7 +270,25 @@ impl Poll {
                 }
             }
         }
-        for name in current.hosts.keys().filter(|n| !hosts.contains_key(*n)) {
+        for (name, held) in current.hosts.iter() {
+            let gone = hosts
+                .get(name)
+                .is_none_or(|now| !Arc::ptr_eq(&now.jail, &held.jail));
+            if !gone {
+                continue;
+            }
+            if self.count_names {
+                // Its counts in memory go to its own directory before it stops being
+                // served; names it resolves after this flush and before the swap are lost.
+                crate::flush_now(
+                    &self.kernel,
+                    &crate::flush_capability(&held.dir, Some(name)),
+                )
+                .await;
+            }
+            if hosts.contains_key(name) {
+                continue;
+            }
             let state = set
                 .state(name)
                 .map_or("not in the domain set", State::as_str);
@@ -261,7 +298,13 @@ impl Poll {
                 format!("domain {name} is {state}, and is no longer served"),
             );
         }
-        let unchanged = hosts.keys().eq(current.hosts.keys())
+        let unchanged = hosts.len() == current.hosts.len()
+            && hosts.iter().all(|(name, now)| {
+                current
+                    .hosts
+                    .get(name)
+                    .is_some_and(|held| Arc::ptr_eq(&now.jail, &held.jail))
+            })
             && set == current.set
             && refused == current.refused;
         if !unchanged {
@@ -287,18 +330,26 @@ impl Poll {
         let dir = wanted
             .canonicalize()
             .map_err(|e| format!("cannot resolve its directory {}: {e}", wanted.display()))?;
+        if self.file.starts_with(&dir) {
+            return Err(format!(
+                "its directory holds the domain set {}, which no domain may read",
+                self.file.display()
+            ));
+        }
+        if !dir.starts_with(&self.root) {
+            return Err(format!(
+                "its directory {} is outside --root {}; keep each domain's directory under it",
+                dir.display(),
+                self.root.display()
+            ));
+        }
         if let Some((other, _)) = others
             .iter()
             .find(|(_, held)| dir.starts_with(&held.dir) || held.dir.starts_with(&dir))
         {
             return Err(format!(
-                "it shares files with {other}; give each its own directory"
-            ));
-        }
-        if self.file.starts_with(&dir) {
-            return Err(format!(
-                "its directory holds the domain set {}, which no domain may read",
-                self.file.display()
+                "it shares files with {other}, which is served already; give each its own \
+                 directory"
             ));
         }
         registry_loads(&dir, &self.registry, name)
@@ -368,9 +419,13 @@ pub fn permission(line: &str, served: &Served) -> (u16, String) {
         );
     };
     match served.set.state(&host) {
-        Some(State::Live) if served.hosts.contains_key(&host) => {
+        Some(State::Live) if served.hosts.get(&host).is_some_and(|h| h.dir.is_dir()) => {
             (200, format!("yes: {host} is live\n"))
         }
+        Some(State::Live) if served.hosts.contains_key(&host) => (
+            404,
+            format!("no: {host} is live but its directory is gone\n"),
+        ),
         Some(State::Live) => (
             404,
             format!(

@@ -27,8 +27,8 @@
 use std::collections::BTreeMap;
 
 use ikigai_core::{
-    AsyncFnEndpoint, Description, EndpointSpace, Error, Exact, Invocation, InvokeFuture, Iri,
-    ReprType, Representation, UriTemplate, Verb,
+    ActionSpec, ArgSpec, AsyncFnEndpoint, Description, EndpointSpace, Error, Exact, Invocation,
+    InvokeFuture, Iri, ReprType, Representation, UriTemplate, Verb,
 };
 use serde::{Deserialize, Serialize};
 
@@ -139,6 +139,11 @@ impl Domains {
         self.by_host.get(host).map(|domain| domain.state)
     }
 
+    /// When `host` entered its state.
+    pub fn since(&self, host: &str) -> Option<&str> {
+        self.by_host.get(host).map(|domain| domain.since.as_str())
+    }
+
     /// The hosts that are `live`.
     pub fn live(&self) -> impl Iterator<Item = &str> {
         self.by_host
@@ -205,8 +210,16 @@ pub fn record() -> AsyncFnEndpoint {
         Description::new("domain")
             .title("One domain's record")
             .summary("A domain's state and since when, from urn:name:domain.")
-            .verb(Verb::Source)
-            .output("application/json"),
+            .action(
+                ActionSpec::new(Verb::Source)
+                    .summary("read one domain's record")
+                    .input(
+                        ArgSpec::new("host")
+                            .summary("the domain, a lowercase host name")
+                            .binding(),
+                    )
+                    .output("application/json"),
+            ),
     )
 }
 

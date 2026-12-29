@@ -93,7 +93,9 @@ use ikigai_fs::FileEndpoint;
 use ikigai_name::docs::{HTMX_PATH, STYLE_IRI, STYLE_PATH};
 use ikigai_name::tenant::{normalize_host, tenant_of, tenant_scope};
 use ikigai_name::{CAP_FLUSH, FLUSH_IRI, REGISTRY_IRI, SEEN_TEMPLATE};
-use ikigai_web::{fixed_cap, AdmitFn, CapFn, EdgeConfig, HttpRequest, Refusal, Route, RouteTable};
+use ikigai_web::{
+    fixed_cap, AdmitFn, Answering, CapFn, EdgeConfig, HttpRequest, Refusal, Route, RouteTable,
+};
 
 #[path = "server/domains.rs"]
 mod domains;
@@ -370,7 +372,6 @@ fn options() -> Options {
         let with = [
             (check, "--check"),
             (report.is_some(), "--report"),
-            (count_names, "--count-names"),
             (git, "--git"),
             (history.is_some(), "--history"),
             (target_health_every.is_some(), "--target-health-every"),
@@ -724,28 +725,38 @@ fn flush_capability(dir: &std::path::Path, tenant: Option<&str>) -> Capability {
 
 /// Store the buffered names on a timer, for as long as the server runs. A failure is
 /// logged and the names stay buffered for the next tick; no request ever waits on this.
-fn spawn_flushes(kernel: Arc<Kernel>, capabilities: Vec<Capability>, every: Duration) {
-    let target = Iri::parse(FLUSH_IRI).expect("FLUSH_IRI is a valid IRI");
+/// The capabilities are read on each tick, so a domain `--domains` adds is counted.
+fn spawn_flushes(
+    kernel: Arc<Kernel>,
+    capabilities: impl Fn() -> Vec<Capability> + Send + 'static,
+    every: Duration,
+) {
     tokio::spawn(async move {
         let mut ticks = tokio::time::interval(every);
         loop {
             ticks.tick().await;
-            for capability in &capabilities {
-                let request = Request::new(Verb::Sink, target.clone());
-                match kernel.issue(request, capability).await {
-                    Ok(answer) => {
-                        if !answer.bytes.ends_with(b"dropped: 0\n") {
-                            eprint!(
-                                "ikigai-name-server: {}",
-                                String::from_utf8_lossy(&answer.bytes)
-                            );
-                        }
-                    }
-                    Err(e) => eprintln!("ikigai-name-server: {e}"),
-                }
+            for capability in capabilities() {
+                flush_now(&kernel, &capability).await;
             }
         }
     });
+}
+
+/// Store the names buffered under `capability` now, logging what is not stored.
+async fn flush_now(kernel: &Kernel, capability: &Capability) {
+    let target = Iri::parse(FLUSH_IRI).expect("FLUSH_IRI is a valid IRI");
+    let request = Request::new(Verb::Sink, target);
+    match kernel.issue(request, capability).await {
+        Ok(answer) => {
+            if !answer.bytes.ends_with(b"dropped: 0\n") {
+                eprint!(
+                    "ikigai-name-server: {}",
+                    String::from_utf8_lossy(&answer.bytes)
+                );
+            }
+        }
+        Err(e) => eprintln!("ikigai-name-server: {e}"),
+    }
 }
 
 /// The most path segments a name is served at over HTTP; a longer path is a 404.
@@ -1056,7 +1067,26 @@ async fn run(options: Options) -> std::io::Result<()> {
                  it read the domain set; keep it outside every tenant's directory"
             ));
         }
-        file
+        // Read by its canonical name under the root, whatever was written: `./x`, an
+        // absolute path or a symlink all name the same file.
+        let under = file
+            .strip_prefix(&root)
+            .expect("checked above")
+            .to_string_lossy()
+            .into_owned();
+        if under.is_empty()
+            || !under
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-/".contains(&b))
+        {
+            refuse(format!(
+                "--domains {name} resolves to {}, whose name this server cannot read; write \
+                 --domains as a file under --root named with letters, digits, dots, dashes, \
+                 underscores and slashes, like domains.json",
+                file.display()
+            ));
+        }
+        (file, under)
     });
 
     let mut names = ikigai_name::space().bind(
@@ -1123,7 +1153,7 @@ async fn run(options: Options) -> std::io::Result<()> {
     // and the engine read from.
     // Whatever `Accept` asks, a redirect namespace answers its redirect: see
     // `server/redirect_faces.rs` (ledger #3774).
-    if let Some(name) = &options.domains {
+    if let Some((_, name)) = &domain_file {
         names = names
             .bind(
                 Exact::new(ikigai_name::domain::DOMAIN_SOURCE_IRI),
@@ -1139,19 +1169,18 @@ async fn run(options: Options) -> std::io::Result<()> {
                 ikigai_name::domain::record(),
             );
     }
+    // A request's own host chooses the registry: see `server/redirect_faces.rs`.
     let registries: redirect_faces::Registries = if tenanted {
         let served = served.clone();
         let registry = options.registry.clone();
-        Arc::new(move || {
-            domains::snapshot(&served)
-                .hosts
-                .values()
-                .map(|host| host.dir.join(&registry))
-                .collect()
+        Arc::new(move |host: Option<&str>| {
+            let served = domains::snapshot(&served);
+            ikigai_name::registry::Registry::reserve_for_tenants(served.hosts.len());
+            served.hosts.get(host?).map(|held| held.dir.join(&registry))
         })
     } else {
-        let only = vec![root.join(&options.registry)];
-        Arc::new(move || only.clone())
+        let only = root.join(&options.registry);
+        Arc::new(move |_: Option<&str>| Some(only.clone()))
     };
     let mut spaces: Vec<Arc<dyn ikigai_core::Space>> = vec![
         Arc::new(redirect_faces::RedirectFaces::new(
@@ -1251,10 +1280,13 @@ async fn run(options: Options) -> std::io::Result<()> {
         fixed_cap(vec![format!("urn:cap:fs:read:{}", root.display())])
     } else {
         config.admit_fn = Some(admit_tenants(served.clone()));
+        config.around_fn = Some(Arc::new(|req: &HttpRequest, answer: Answering<'_>| {
+            Answering::new(redirect_faces::HOST.scope(request_host(req), answer))
+        }));
         tenant_caps(served.clone())
     };
     let mut domain_note = String::new();
-    if let Some(file) = domain_file {
+    if let Some((file, _)) = domain_file {
         domains::spawn(domains::Poll {
             kernel: Arc::clone(&kernel),
             shared: served.clone(),
@@ -1263,6 +1295,7 @@ async fn run(options: Options) -> std::io::Result<()> {
             registry: options.registry.clone(),
             cache_files: options.cache_files,
             fixed: tenants.keys().cloned().collect(),
+            count_names: options.count_names,
         });
         domain_note = format!(
             ", reading the domain set every {}s",
@@ -1334,12 +1367,16 @@ async fn run(options: Options) -> std::io::Result<()> {
     };
     let counting = if options.count_names {
         let every = options.flush_every.unwrap_or(FLUSH_EVERY_SECONDS);
-        let capabilities = if tenants.is_empty() {
-            vec![flush_capability(&root, None)]
-        } else {
-            tenants
+        let served = served.clone();
+        let root = root.clone();
+        let capabilities = move || {
+            if !tenanted {
+                return vec![flush_capability(&root, None)];
+            }
+            domains::snapshot(&served)
+                .hosts
                 .iter()
-                .map(|(host, dir)| flush_capability(dir, Some(host)))
+                .map(|(host, held)| flush_capability(&held.dir, Some(host)))
                 .collect()
         };
         spawn_flushes(

@@ -499,8 +499,8 @@ fn the_permission_listens_on_loopback_only_and_needs_a_domain_set() {
         ),
         (&["--domains", "missing.json"], "cannot resolve --domains"),
         (
-            &["--domains", "domains.json", "--count-names"],
-            "does not combine with --count-names",
+            &["--domains", "domains.json", "--git"],
+            "does not combine with --git",
         ),
     ];
     for (args, says) in cases {
@@ -531,4 +531,199 @@ fn tenant_flags_keep_working_beside_a_domain_set() {
         200,
         "a --tenant host stays"
     );
+}
+
+/// Wait two reads of the set, then the permission's answer for `host`.
+fn settled(permission: SocketAddr, host: &str) -> Response {
+    std::thread::sleep(Duration::from_secs(5));
+    ask(permission, host)
+}
+
+fn never_shares(new: &str, target: &str) {
+    let root = one_live();
+    // A nested directory with a registry of its own, so only the overlap refuses it.
+    write_site(&root, &format!("{OLD}/sub"), "Hidden");
+    std::os::unix::fs::symlink(root.join(target), root.join(new)).expect("symlink");
+    let (server, permission) = with_domains(&root, &[]);
+    set_domains(&root, &[(OLD, "live"), (new, "live")]);
+    let answer = settled(permission, new);
+    assert_eq!(answer.status, 404, "{new} -> {target}: {}", answer.body);
+    assert!(answer.body.contains("shares files"), "{}", answer.body);
+    assert_eq!(
+        server.get(new, "/resmud/core").status,
+        421,
+        "{new} -> {target}"
+    );
+    assert_eq!(server.get(OLD, "/resmud/core").status, 200);
+    assert_eq!(ask(permission, OLD).status, 200);
+}
+
+#[test]
+fn a_new_domain_never_shares_a_directory_with_a_held_one_whatever_it_sorts_as() {
+    // OLD is iriref.org: one name sorts before it and one after.
+    for new in ["aaa.example", "zzz.example"] {
+        never_shares(new, OLD);
+        never_shares(new, &format!("{OLD}/sub"));
+    }
+}
+
+#[test]
+fn a_domain_whose_directory_holds_the_domain_set_is_refused() {
+    let root = scratch_root();
+    write_site(&root, "holder", "Secret");
+    std::fs::create_dir_all(root.join("sets")).expect("sets");
+    write_site(&root, OLD, "Weapon");
+    std::os::unix::fs::symlink(root.join("sets"), root.join("aaa.example")).expect("symlink");
+    // A registry in the set's directory, so only the set refuses it.
+    std::fs::copy(
+        root.join("holder/registry.json"),
+        root.join("sets/registry.json"),
+    )
+    .expect("registry");
+    let write = |domains: &str| {
+        std::fs::write(root.join("sets/domains.json"), domains).expect("set");
+    };
+    write(r#"{"domains":[{"host":"iriref.org","state":"live","since":"2026-12-29"}]}"#);
+    let ask_at = unique_addr();
+    let ask_text = ask_at.to_string();
+    let server = Server::start(
+        &root,
+        &["--domains", "sets/domains.json", "--ask-listen", &ask_text],
+    );
+    wait_for(|| server.get(OLD, "/resmud/core").status == 200, "OLD");
+    write(
+        r#"{"domains":[{"host":"iriref.org","state":"live","since":"2026-12-29"},
+        {"host":"aaa.example","state":"live","since":"2026-12-29"}]}"#,
+    );
+    let answer = settled(ask_at, "aaa.example");
+    assert_eq!(answer.status, 404, "{}", answer.body);
+    assert!(answer.body.contains("domain set"), "{}", answer.body);
+    assert_eq!(server.get("aaa.example", "/domains.json").status, 421);
+}
+
+const REDIRECT: &str = r#"{"namespaces":[{"prefix":"resmud","owner":"urn:cap:name:admin:resmud","strategy":"redirect","target":"https://elsewhere.example/resmud/"}]}"#;
+
+#[test]
+fn one_domains_redirect_does_not_depend_on_another_domain() {
+    let root = one_live();
+    std::fs::write(root.join(OLD).join("registry.json"), REDIRECT).expect("redirect");
+    let (server, _) = with_domains_waiting(&root, &[]);
+    let png = |server: &Server| {
+        server
+            .get_with(OLD, "/resmud/x", &[("Accept", "image/png")])
+            .status
+    };
+    assert_eq!(png(&server), 302, "alone");
+    // NEW, live, hosts resmud.
+    set_domains(&root, &[(OLD, "live"), (NEW, "live")]);
+    wait_for(|| server.get(NEW, "/resmud/core").status == 200, "NEW");
+    assert_eq!(png(&server), 302, "beside a hosted resmud");
+    // NEW's registry breaks while it is held.
+    std::fs::write(root.join(NEW).join("registry.json"), "{oops").expect("broken");
+    assert_eq!(png(&server), 302, "beside a broken registry");
+    // NEW's directory goes away.
+    std::fs::remove_dir_all(root.join(NEW)).expect("gone");
+    assert_eq!(png(&server), 302, "beside a domain whose directory is gone");
+}
+
+#[test]
+fn a_redirect_does_not_depend_on_another_tenant() {
+    let root = one_live();
+    std::fs::write(root.join(OLD).join("registry.json"), REDIRECT).expect("redirect");
+    let server = Server::start(&root, &["--tenant", OLD, "--tenant", NEW]);
+    let answer = server.get_with(OLD, "/resmud/x", &[("Accept", "image/png")]);
+    assert_eq!(answer.status, 302, "{}", answer.body);
+    // The hosted one keeps its strict faces.
+    let answer = server.get_with(NEW, "/resmud/core", &[("Accept", "image/png")]);
+    assert_eq!(answer.status, 406, "{}", answer.body);
+}
+
+/// `with_domains`, waiting for OLD to answer anything but 421.
+fn with_domains_waiting(root: &Path, more: &[&str]) -> (Server, SocketAddr) {
+    let ask_at = unique_addr();
+    let ask_text = ask_at.to_string();
+    let mut args = vec![
+        "--domains",
+        "domains.json",
+        "--ask-listen",
+        ask_text.as_str(),
+    ];
+    args.extend_from_slice(more);
+    let server = Server::start(root, &args);
+    wait_for(|| ask(ask_at, OLD).status == 200, "OLD live");
+    (server, ask_at)
+}
+
+#[test]
+fn a_domain_added_while_running_is_counted_under_its_own_directory() {
+    let root = one_live();
+    let (server, _) = with_domains(&root, &["--count-names", "--flush-every", "1"]);
+    set_domains(&root, &[(OLD, "live"), (NEW, "live")]);
+    wait_for(|| server.get(NEW, "/resmud/core").status == 200, "NEW");
+    let seen = |dir: PathBuf| {
+        std::fs::read_dir(dir)
+            .map(|entries| entries.count())
+            .unwrap_or(0)
+    };
+    wait_for(
+        || seen(root.join(NEW).join("seen")) > 0,
+        "NEW's count on disk",
+    );
+    assert_eq!(seen(root.join("seen")), 0, "counted under the root");
+    // OLD's own files hold OLD's requests only: NEW's directory is NEW's alone.
+    assert!(!root.join(OLD).join(NEW).exists());
+}
+
+#[test]
+fn counts_of_a_suspended_domain_are_flushed() {
+    let root = one_live();
+    set_domains(&root, &[(OLD, "live"), (NEW, "live")]);
+    let (server, _) = with_domains(&root, &["--count-names", "--flush-every", "3600"]);
+    wait_for(|| server.get(NEW, "/resmud/core").status == 200, "NEW");
+    set_domains(&root, &[(OLD, "live"), (NEW, "suspended")]);
+    wait_for(
+        || {
+            std::fs::read_dir(root.join(NEW).join("seen"))
+                .map(|e| e.count() > 0)
+                .unwrap_or(false)
+        },
+        "NEW's count flushed on suspension",
+    );
+}
+
+#[test]
+fn a_domain_set_path_that_starts_is_read() {
+    for name in ["./domains.json", "my domains.json", "link.json", "ABSOLUTE"] {
+        let root = one_live();
+        if name == "my domains.json" {
+            std::fs::copy(root.join("domains.json"), root.join(name)).expect("copy");
+        }
+        if name == "link.json" {
+            std::os::unix::fs::symlink(root.join("domains.json"), root.join(name))
+                .expect("symlink");
+        }
+        let path = if name == "ABSOLUTE" {
+            root.join("domains.json").display().to_string()
+        } else {
+            name.to_string()
+        };
+        match Server::try_start(&root, &["--domains", &path]) {
+            Some(server) => wait_for(
+                || server.get(OLD, "/resmud/core").status == 200,
+                &format!("OLD served with --domains {path:?}"),
+            ),
+            None => {
+                let out = Command::new(env!("CARGO_BIN_EXE_ikigai-name-server"))
+                    .arg("--listen")
+                    .arg("127.0.0.1:0")
+                    .arg("--root")
+                    .arg(&*root)
+                    .args(["--domains", &path])
+                    .output()
+                    .expect("run");
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                assert!(stderr.contains("write --domains"), "{path:?}: {stderr}");
+            }
+        }
+    }
 }

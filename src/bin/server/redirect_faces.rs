@@ -16,11 +16,13 @@
 //! other namespace, resolves exactly as before. Deciding by namespace kind rather than by
 //! dropping the document's declarations is what keeps a hosted namespace's `406`.
 //!
-//! The probe carries no capability and no `Host`, so the overlay reads every registry this
-//! server serves and relaxes a path only when it is a PUBLIC redirect in each registry that
-//! claims it. A namespace that is not public keeps the door's refusal, so a caller cannot
-//! tell it from a name nobody claims; and a prefix two tenants hold differently keeps the
-//! strict faces for both rather than let one tenant's claim change another's answers.
+//! The probe carries no capability and no `Host`, so the server scopes the request's own
+//! host in [`HOST`] around the door's answer (`EdgeConfig::around_fn`), and the overlay
+//! reads that host's registry alone: one domain's answers never depend on another's
+//! (ledger #5413). With no host in scope on a server with tenants it keeps the strict
+//! faces. It relaxes a path only when it is a PUBLIC redirect: a namespace that is not
+//! public keeps the door's refusal, so a caller cannot tell it from a name nobody claims.
+//! The door's description is computed on each probe, never cached, so none crosses hosts.
 //!
 //! The registry is read here with `std::fs`, because a space resolves synchronously and the
 //! kernel's reads are not. The probe shares the endpoint's byte comparison, so even
@@ -37,8 +39,13 @@ use std::sync::Arc;
 /// The IRI prefix the public document routes resolve under (see `routes`).
 const DOC_PREFIX: &str = "urn:name:doc:";
 
-/// The registry files to read now: one per host served, which `--domains` changes.
-pub type Registries = Arc<dyn Fn() -> Vec<PathBuf> + Send + Sync>;
+/// The registry file to read for a request to a host, if that host is served.
+pub type Registries = Arc<dyn Fn(Option<&str>) -> Option<PathBuf> + Send + Sync>;
+
+tokio::task_local! {
+    /// The host of the request being answered, as the door admitted it.
+    pub static HOST: Option<String>;
+}
 
 /// The overlay: `inner` with redirect paths described without faces.
 pub struct RedirectFaces {
@@ -47,36 +54,29 @@ pub struct RedirectFaces {
 }
 
 impl RedirectFaces {
-    /// Wrap `inner`, reading the registry files at `registries`: one per tenant, or the
-    /// root's one for a server with no tenants.
+    /// Wrap `inner`, reading the registry file `registries` names for a request's host:
+    /// its own, or the root's one for a server with no tenants.
     pub fn new(inner: Arc<dyn Space>, registries: Registries) -> RedirectFaces {
-        Registry::reserve_for_tenants(registries().len());
         RedirectFaces { inner, registries }
     }
 
-    /// Whether `name` is a public redirect in every registry that claims it, and in one
-    /// at least. A registry that cannot be read keeps the strict faces.
+    /// Whether `name` is a public redirect in the registry of the request's own host. A
+    /// registry that cannot be read keeps the strict faces.
     fn redirects(&self, name: &str) -> bool {
-        let mut claimed = false;
-        let files = (self.registries)();
-        // A domain set can grow while serving: keep a cached version for each.
-        Registry::reserve_for_tenants(files.len());
-        for file in &files {
-            let Some(registry) = std::fs::read(file)
-                .ok()
-                .and_then(|bytes| Registry::cached(&bytes).ok())
-            else {
-                return false;
-            };
-            match registry.lookup(name) {
-                None => {}
-                Some(ns) if ns.public && matches!(ns.strategy, Strategy::Redirect { .. }) => {
-                    claimed = true;
-                }
-                Some(_) => return false,
-            }
-        }
-        claimed
+        let host = HOST.try_with(Clone::clone).ok().flatten();
+        let Some(file) = (self.registries)(host.as_deref()) else {
+            return false;
+        };
+        let Some(registry) = std::fs::read(file)
+            .ok()
+            .and_then(|bytes| Registry::cached(&bytes).ok())
+        else {
+            return false;
+        };
+        matches!(
+            registry.lookup(name),
+            Some(ns) if ns.public && matches!(ns.strategy, Strategy::Redirect { .. })
+        )
     }
 }
 
