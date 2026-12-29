@@ -45,6 +45,7 @@
 //! | `urn:name:git-status:{prefix}` | Source | what those refreshes found, for the namespace's administrator |
 //! | `urn:name:namespace:prefix:{prefix}:name:{name}` | Source | one row of a redirect namespace's table, for its owner |
 //! | `urn:name:namespace:prefix:{prefix}:name` | Source | every row of that table, for its owner |
+//! | `urn:name:table-id:prefix:{prefix}` | Source | that table's content ID, which a lookup reads instead of the table |
 //!
 //! `urn:name:registry`, `urn:name:resolve` and `urn:name:document` also answer as
 //! of a date, from the vocabulary's history rather than any cache; see [`history`].

@@ -1,28 +1,58 @@
 # Changelog
 
-## Unreleased
+## Unreleased (0.11.0)
 
+- **Breaking** (library): `Strategy::Redirect` gains `table` and `names`; `Redirection`
+  gains `row`; `Limits` gains `max_table_bytes`; `Resolution` gains `row`; `ClaimError`
+  gains `BadTable`. Code that builds or matches these exhaustively must name the new
+  fields and the new variant, so the next release is 0.11.0.
 - A redirect namespace may name a **table** of names (ledger #5412): `"table":
   "urn:file:id.names.json"`, a document read through the kernel holding `{"rows": [...]}`,
   each row a `name` with a `target` and optional `status`, or `retired` with a reason (410).
-  An exact row answers first, then the rules, then the target. With `"names": "exact"` the
-  namespace needs no target, and a name with no row and no rule is 404, counted as a miss
-  and not as a name resolved. A table is refused whole, naming the namespace and the row,
-  for a repeated name, a name not in canonical form, a target or status a rule would
-  refuse, an unknown key, a retired row with no reason, or more than
-  `limits.max_table_bytes` (default 16 MiB). A refused table answers that refusal for its
-  own namespace only; every other namespace is served as before. The resolution says
-  `row` in JSON, `name:row` in Turtle and `row:<name>` in the line. The owner reads rows at
-  `urn:name:namespace:prefix:{prefix}:name:{name}` and lists them at
-  `urn:name:namespace:prefix:{prefix}:name`.
-- **Upgrade.** An older registry loads and is written back unchanged on this version.
-  A registry naming a table on an **older version**: a namespace with `"names": "exact"`
-  and no target is refused there (the whole registry, naming it), which is loud. A
-  namespace that keeps a target **silently answers that target for every name**, including
-  the names its table retires, because older versions ignore `table` and `names`. Manual
-  step before running an older version: remove `target` from every namespace whose table
-  retires a name (so the older version refuses the registry instead of answering), or
-  stay on this version.
+  An exact row answers first, then the rules, then the target; a stored delegation head
+  answers before all of them. With `"names": "exact"` the namespace needs no target, and a
+  name with no row and no rule is 404, counted in `seen/` as a miss and not as a name
+  resolved, as a retired row is. A table is refused whole, naming the namespace and the
+  row, for a repeated name, a name not in canonical form or holding a space or a control
+  character, a target or status a rule would refuse, 301 or 308 where the namespace pins a
+  recovery key, an unknown or repeated key, a retired row with no reason, more than
+  `limits.max_table_bytes` (default 16 MiB), or a table that cannot be read (a missing
+  file is a 500, never a 404). A refused table answers 500 for its own namespace only,
+  saying to the public only that the namespace's table is refused; the row is named in the
+  server's log, in `--check` and to the owner. Every other namespace is served as before.
+  The resolution says `row` in JSON, `name:row` in Turtle and `row:<name>` in the line. The
+  owner reads rows at `urn:name:namespace:prefix:{prefix}:name:{name}` and lists them at
+  `urn:name:namespace:prefix:{prefix}:name`. `--check` reads and parses every table.
+  A lookup is one hash probe; the parsed table is kept per tenant, namespace and table,
+  and over a cacheable source (`--cache-files`) a lookup reads
+  `urn:name:table-id:prefix:{prefix}` instead of reading and hashing the table. Without
+  it, each lookup hashes the table: see the README for the cost.
+- `urn:name:admin` and `urn:name:claim` accept `table` and `names` (`any` or `exact`)
+  for a redirect, and `target` is optional with `names=exact`. An update to a namespace
+  that names a table, or `names: exact`, and leaves it out is refused and writes nothing;
+  an empty `table=` or `names=any` drops it.
+- **Upgrade: an older registry on this version.** It loads and is written back unchanged,
+  except for these shapes on a `redirect`, where older versions ignored `names` and
+  `table` (fixtures in `tests/fixtures/older-redirect/`):
+  - `"names": null` or `"table": null`: as if left out. No change.
+  - `"names": "exact"` written by hand: **changes the answer.** A name with no row and no
+    rule is now 404 where it redirected to the target. Manual step: remove `names`, or
+    list the names in a table.
+  - `"names"` with any other word (`"some"`, `"terms"`), or `"table"` that is not an IRI
+    (or not a string): **refuses the whole registry**, naming the namespace. Manual step:
+    remove the key, or correct it.
+  - `"target": ""` with no `"names": "exact"`: **refuses the whole registry**, naming the
+    namespace, where before only that namespace failed when asked. Manual step: give it a
+    target, or add `"names": "exact"` and a table.
+- **Upgrade: a registry with a table on an older version.** A namespace with `"names":
+  "exact"` and no target is refused there (the whole registry, naming it), which is loud.
+  A namespace that keeps a target **silently answers that target for every name**,
+  including the names its table retires, because older versions ignore `table` and
+  `names`. Manual step before running an older version: remove `target` from every
+  namespace whose table retires a name (so the older version refuses the registry instead
+  of answering), or stay on this version. And an older binary **drops `table` and `names`
+  for good** the next time it writes the registry (a claim, an admin update or a
+  re-point): put them back by hand after returning to this version.
 
 ## 0.10.1
 

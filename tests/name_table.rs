@@ -772,3 +772,22 @@ fn a_claim_records_a_table_and_names_exact() {
         "{err:?}"
     );
 }
+
+/// Point 9: the documentation face gives an exact namespace with no target a sentence
+/// of its own, not "served by its owner at  —".
+#[test]
+fn the_documentation_face_of_an_exact_namespace_names_no_empty_target() {
+    let w = world();
+    let err = issue(
+        &w.kernel,
+        "urn:name:docs",
+        &[("prefix", "exact")],
+        &Capability::root(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(&err, Error::Endpoint(m) if m.contains("answers only the names its owner lists")
+            && !m.contains(" at  ")),
+        "{err:?}"
+    );
+}

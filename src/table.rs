@@ -835,6 +835,18 @@ mod tests {
                 r#"{"rows":[{"name":"a"}]}"#,
                 "row 1 (\"a\") has neither a target nor retired",
             ),
+            (
+                r#"{"rows":[{"name":"a","retired":"x","name":"b"}]}"#,
+                "row 1 (\"a\") repeats the key \"name\"",
+            ),
+            (
+                r#"{"rows":[{"name":"a","target":"https://x.example/"}],"rows":[]}"#,
+                "it repeats the key \"rows\"",
+            ),
+            (
+                r#"{"rows":[{"name":"a\nb","target":"https://x.example/"}]}"#,
+                "row 1 (\"a\\nb\") holds a newline in its name",
+            ),
         ] {
             let got = refused(bytes);
             assert!(got.contains(want), "{bytes}: {got}");

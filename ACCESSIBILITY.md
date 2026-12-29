@@ -12,7 +12,7 @@ claim. Adapted from the [ACCESSIBILITY.md template](https://github.com/mgifford/
 | Status | Evaluation in progress. No conformance claim. |
 | Owner | the maintainers of this repository |
 | Report a barrier | [a GitHub issue](https://github.com/ikigai-rs/ikigai-name/issues/new?labels=accessibility) with the `accessibility` label; anything security-sensitive through [private vulnerability reporting](https://github.com/ikigai-rs/ikigai-name/security/advisories/new) |
-| Last reviewed | 2026-11-12 |
+| Last reviewed | 2026-12-29 |
 
 ## What it emits that people read
 
@@ -53,7 +53,27 @@ claim. Adapted from the [ACCESSIBILITY.md template](https://github.com/mgifford/
   what would (`"x" cannot administer a namespace: an owner is a capability that begins
   `urn:cap:name:admin:` and goes on to name something, such as `urn:cap:name:admin:staff`; leave
   it out to use the namespace's own`). A refusal to administer names the capability the registry
-  records as its owner. A delegation log that is refused (`src/delegation.rs`) names the namespace and the record
+  records as its owner. A redirect namespace's table of names (`src/table.rs`) adds these. A name a row retires
+  answers `name: "gone" of the namespace "x" is retired: <reason>`, and a name that a
+  namespace with `names: exact` does not hold answers `name: "x/y" is not a name of the
+  namespace "x"`. A refused or unreadable table answers anyone asking a name under it with
+  only `name: the table <iri> of the namespace "x" is refused, so no name under it is
+  answered until its owner fixes it`, and never quotes a row. Its owner, `--check` and the
+  server's log (one line: `ikigai-name: [tenant <host>: ]name: the table <iri> of the
+  namespace "x" is refused, so no name under it is answered until it is fixed: <why>`) read
+  why, naming the row by its place and its name, for example `row 2 ("a") repeats a name
+  an earlier row holds`, `row 1 ("a b") holds a space in its name, which no plain request
+  can ask for`, `row 3 ("old") answers 308, and the namespace pins a recovery key, so no
+  row can answer 301 or 308: ...; use 302 or 307`, `it repeats the key "rows"; a key
+  appears once in an object`, `it is 40 bytes, over this host's 32-byte ceiling (raise
+  limits.max_table_bytes in the registry)`, or `it cannot be read: <the read's refusal>`.
+  A control character in a quoted name is written escaped (`"a\nb"`), so a refusal is
+  always one line. An update through `urn:name:admin` that would drop a table or `names:
+  exact` is refused, naming the field and the table, saying that nothing was written, and
+  giving the two ways on (`Send table=<iri> to keep it, or table= with no value to drop
+  it`). The documentation face for an exact namespace with no target says `name: "x"
+  answers only the names its owner lists, each a redirect to where its owner serves it —
+  documentation lives there`. A delegation log that is refused (`src/delegation.rs`) names the namespace and the record
   by its number, and says why (`name: the delegation log for "x" is refused: record 1 is not
   signed by ed25519:<hex>, the key record 0 names`). A log that would move a namespace back
   says so and asks for the whole log, and one that disagrees with the head already held says
