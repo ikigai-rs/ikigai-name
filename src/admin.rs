@@ -280,36 +280,46 @@ fn table_arg(inv: &Invocation<'_>) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// Refuse a redirect update that would silently drop the table or `names: exact`
-/// the held entry sets: a Sink replaces the strategy whole, and without them a name
-/// the table retires, or one it does not hold, would redirect to the target again.
-/// Naming the field with an explicit value (`table=` empty, `names=any`) drops it.
+/// Refuse an update that would silently drop the table or `names: exact` the held
+/// redirect entry sets, whatever strategy it names: a Sink replaces the strategy whole,
+/// and without them a name the table retires, or one it does not hold, would redirect
+/// again, now or after a later update back to `redirect`. Naming the field with an
+/// explicit value (`table=` empty, `names=any`) drops it.
 fn refuse_dropped_table(held: &Strategy, inv: &Invocation<'_>, prefix: &str) -> Result<()> {
     let Strategy::Redirect { table, names, .. } = held else {
         return Ok(());
     };
-    if inv.inline_str("strategy").map(str::trim) != Ok("redirect") {
-        return Ok(());
-    }
+    let named = inv.inline_str("strategy").map(str::trim).unwrap_or("");
     if let (Some(iri), Err(_)) = (table, inv.inline_str("table")) {
+        let how = if named == "redirect" {
+            format!("Send table={iri} to keep it, or table= with no value to drop it")
+        } else {
+            format!(
+                "A {named} namespace has no table: send table= with no value to drop it \
+                 and change the strategy"
+            )
+        };
         return Err(Error::InvalidArgument {
             name: "table".into(),
             detail: format!(
                 "the namespace {prefix:?} reads its names from the table {iri}, and this \
                  update names no table, so it would drop the table and every name it retires \
-                 would redirect again; nothing was written. Send table={iri} to keep it, or \
-                 table= with no value to drop it"
+                 would redirect again; nothing was written. {how}"
             ),
         });
     }
     if *names == Names::Exact && inv.inline_str("names").is_err() {
+        let how = if named == "redirect" {
+            "Send names=exact to keep it, or names=any to drop it"
+        } else {
+            "Send names=any to drop it and change the strategy"
+        };
         return Err(Error::InvalidArgument {
             name: "names".into(),
             detail: format!(
                 "the namespace {prefix:?} holds only the names its table and rules hold \
                  (names=exact), and this update leaves names out, so every other name would \
-                 redirect to the target; nothing was written. Send names=exact to keep it, \
-                 or names=any to drop it"
+                 redirect to the target; nothing was written. {how}"
             ),
         });
     }

@@ -26,11 +26,16 @@
   A lookup is one hash probe; the parsed table is kept per tenant, namespace and table,
   and over a cacheable source (`--cache-files`) a lookup reads
   `urn:name:table-id:prefix:{prefix}` instead of reading and hashing the table. Without
-  it, each lookup hashes the table: see the README for the cost.
+  it, each lookup hashes the table: see the README for the cost. A table read as of a
+  date is kept apart from the current one, so a question about the past never makes the
+  next current lookup parse again, and is held to today's `max_table_bytes` in every
+  face. A refused table is written to the log once when it is first found (an unreadable
+  one again only after a read in between); one read as of a date is not logged.
 - `urn:name:admin` and `urn:name:claim` accept `table` and `names` (`any` or `exact`)
   for a redirect, and `target` is optional with `names=exact`. An update to a namespace
-  that names a table, or `names: exact`, and leaves it out is refused and writes nothing;
-  an empty `table=` or `names=any` drops it.
+  that names a table, or `names: exact`, and leaves it out is refused and writes nothing,
+  whatever strategy it names (a change to `hosted`, `mirror` or `content` too); an empty
+  `table=` or `names=any` drops it.
 - **Upgrade: an older registry on this version.** It loads and is written back unchanged,
   except for these shapes on a `redirect`, where older versions ignored `names` and
   `table` (fixtures in `tests/fixtures/older-redirect/`):

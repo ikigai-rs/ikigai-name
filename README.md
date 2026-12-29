@@ -273,7 +273,9 @@ is a second thing to keep in step. The resolver reads whole documents into
 memory, so an unbounded one is the only way a single request can hurt the host;
 exceeding the ceiling is refused with an error naming the setting that would
 raise it. An answer as of a date is held to today's ceilings, not to the ones the
-file held on that date.
+file held on that date: a past document to today's `max_document_bytes` and a past
+table to today's `max_table_bytes`, in the document, `urn:name:resolve` and
+`urn:name:resolution` alike.
 
 ## Redirects: statuses and rewrite rules
 
@@ -462,9 +464,12 @@ file when it is the default); or a table that cannot be read at all. While it is
 refused, every name under that namespace answers **500** with only
 `name: the table <iri> of the namespace "id" is refused, so no name under it is answered
 until its owner fixes it`; every other namespace is served as before. The row and the
-reason are written once to the server's log, and to the owner at the faces below. A
-missing table is a 500 too, never a 404 that would tell a client a retired name is
-simply not held.
+reason are written to the server's log, one line when the refusal is first found: a bad
+table again only when its bytes change, and a table that cannot be read again only after
+it has been read in between. A table read as of a date is kept apart from the current
+one and is not logged, since the log speaks of what is served now; the one who asked is
+told. The owner reads the reason at the faces below. A missing table is a 500 too,
+never a 404 that would tell a client a retired name is simply not held.
 
 `--check` reads every table under `limits.max_table_bytes` and parses it, so a bad row,
 a garbage file, a missing file or an oversized table stops the check with the refusal
@@ -477,10 +482,13 @@ The owner reads the table, and nobody else does:
 | `urn:name:namespace:prefix:{prefix}:name:{name}` | Source | one row, as JSON; needs the namespace's owner |
 | `urn:name:namespace:prefix:{prefix}:name` | Source | every row in the table's order, as a JSON list; needs the namespace's owner. For a refused table, the refusal with the row |
 
-There is no write face yet: edit the table's file. `urn:name:admin` keeps a table: an
-update to a namespace that names one must name it again (`table=<iri>`), or drop it
-with an empty `table=`, and the same holds for `names=exact`; an update that leaves
-either out is refused and writes nothing.
+There is no write face yet: edit the table's file. `urn:name:admin` keeps a table,
+whatever strategy an update names: an update to a namespace that names one must name
+it again (`table=<iri>`, for a redirect), or drop it with an empty `table=`, and the
+same holds for `names=exact` (drop it with `names=any`). An update that leaves either
+out is refused, writes nothing, and says how; so a change to `hosted`, `mirror` or
+`content` must send `table=` empty, and a name the table retired cannot redirect again
+after a later change back to `redirect`.
 
 The resolution says which row answered: `"row": "report"` in JSON, `name:row` in
 Turtle, and `row:report` in the line. In `seen/`, a row counts as a name resolved,

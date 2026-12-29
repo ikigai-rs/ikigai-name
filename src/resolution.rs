@@ -670,12 +670,13 @@ pub(crate) async fn resolve_in(
 ) -> Result<Representation> {
     let at = as_of_arg(inv)?;
     let registry = crate::load_at(inv, at.as_ref()).await?;
-    // The ceiling is this deployment's today, whatever a past file allowed, as for the
-    // document (see `crate::document`); which namespace meant what is the past's.
-    let ceiling = match &at {
-        Some(_) => crate::load(inv).await?.limits.max_document_bytes,
-        None => registry.limits.max_document_bytes,
+    // The ceilings are this deployment's today, whatever a past file allowed, as for
+    // the document (see `crate::document`); which namespace meant what is the past's.
+    let limits = match &at {
+        Some(_) => crate::load(inv).await?.limits,
+        None => registry.limits.clone(),
     };
+    let ceiling = limits.max_document_bytes;
     match answer(&registry, name, inv.capability, at.as_ref())? {
         Answer::Delegated(upstream) => {
             forward(inv, upstream, name, Face::Resolution, Some(face)).await
@@ -683,8 +684,7 @@ pub(crate) async fn resolve_in(
         Answer::Claimed(namespace) => {
             crate::names::check(inv, namespace, name, at.as_ref(), ceiling, seen).await?;
             let table =
-                crate::table::read(inv, namespace, at.as_ref(), registry.limits.max_table_bytes)
-                    .await?;
+                crate::table::read(inv, namespace, at.as_ref(), limits.max_table_bytes).await?;
             stat::note_redirect(seen, inv, at.as_ref(), namespace, name, table.as_deref());
             let found = resolution(
                 namespace,

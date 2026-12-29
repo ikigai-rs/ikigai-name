@@ -318,8 +318,8 @@ fn every_loader_refusal_is_named_through_the_binary() {
             "its status 404",
         ),
         (
-            r#"[{"name":"a","target":"https://e.example/","colour":1}]"#,
-            "unknown key \"colour\"",
+            r#"[{"name":"a","target":"https://e.example/","color":1}]"#,
+            "unknown key \"color\"",
         ),
         (r#"[{"name":"a","retired":" "}]"#, "retired with no reason"),
         (

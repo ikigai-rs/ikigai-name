@@ -9,7 +9,7 @@ use ikigai_core::{
 };
 use ikigai_name::admin::admin_scope;
 use ikigai_name::tenant::{tenant_of, tenant_scope};
-use ikigai_name::REGISTRY_IRI;
+use ikigai_name::{HISTORY_IRI, REGISTRY_IRI};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
@@ -68,6 +68,16 @@ fn world_with(registry: &str, open: &str) -> World {
 
 /// The world, with the `open` table's source cacheable (`--cache-files`) or not.
 fn world_built(registry: &str, open: &str, cacheable: bool) -> World {
+    world_full(registry, open, cacheable, None)
+}
+
+/// The world, with a history that answers `past_registry` for the registry and
+/// `past_open` for the `open` table, whatever date is asked.
+fn world_past(registry: &str, open: &str, cacheable: bool, past: (&str, &str)) -> World {
+    world_full(registry, open, cacheable, Some(past))
+}
+
+fn world_full(registry: &str, open: &str, cacheable: bool, past: Option<(&str, &str)>) -> World {
     let open = Arc::new(RwLock::new(open.to_string()));
     let registry = Arc::new(RwLock::new(registry.to_string()));
     let open_reads = Arc::new(AtomicUsize::new(0));
@@ -108,6 +118,26 @@ fn world_built(registry: &str, open: &str, cacheable: bool) -> World {
             Exact::new("urn:test:hidden-names"),
             source("hidden-names", fixed(EXACT_NAMES)),
         );
+    let space = match past {
+        None => space,
+        Some((past_registry, past_open)) => {
+            let (past_registry, past_open) = (past_registry.to_string(), past_open.to_string());
+            space.bind(
+                Exact::new(HISTORY_IRI),
+                FnEndpoint::new("history", move |inv: &Invocation<'_>| {
+                    let text = match inv.inline_str("source")? {
+                        REGISTRY_IRI => &past_registry,
+                        "urn:test:open-names" => &past_open,
+                        other => return Err(Error::NotFound(format!("{other} then"))),
+                    };
+                    Ok(Representation::new(
+                        ReprType::new("application/json"),
+                        text.as_bytes().to_vec(),
+                    ))
+                }),
+            )
+        }
+    };
     World {
         kernel: Kernel::new(Arc::new(space)),
         registry,
@@ -789,5 +819,221 @@ fn the_documentation_face_of_an_exact_namespace_names_no_empty_target() {
         matches!(&err, Error::Endpoint(m) if m.contains("answers only the names its owner lists")
             && !m.contains(" at  ")),
         "{err:?}"
+    );
+}
+
+/// Round three, point 1: a table that cannot be read is written to the log once when it
+/// is first found, and again only after it has been read in between.
+#[test]
+fn a_missing_table_is_logged_once_until_it_is_read_again() {
+    let me = Capability::scoped([tenant_scope("missing-log.example").unwrap()]);
+    let logged = || {
+        ikigai_name::table::logged_on_this_thread()
+            .iter()
+            .filter(|l| l.contains("missing-log.example") && l.contains("cannot be read"))
+            .count()
+    };
+    let before = logged();
+    let line = |w: &World, path: &str| issue(&w.kernel, "urn:name:resolve", &[("path", path)], &me);
+    let missing = REGISTRY.replace("urn:test:open-names", "urn:test:missing-then-found");
+    let found = Arc::new(RwLock::new(None::<String>));
+    let space = {
+        let found = found.clone();
+        ikigai_name::space()
+            .bind(
+                Exact::new(REGISTRY_IRI),
+                source("registry", Arc::new(RwLock::new(missing))),
+            )
+            .bind(
+                Exact::new("urn:test:missing-then-found"),
+                FnEndpoint::new("missing-then-found", move |_: &Invocation<'_>| match found
+                    .read()
+                    .unwrap()
+                    .as_ref()
+                {
+                    Some(text) => Ok(Representation::new(
+                        ReprType::new("application/json"),
+                        text.as_bytes().to_vec(),
+                    )),
+                    None => Err(Error::NotFound("urn:test:missing-then-found".into())),
+                }),
+            )
+    };
+    let w = World {
+        kernel: Kernel::new(Arc::new(space)),
+        registry: Arc::new(RwLock::new(String::new())),
+        open: Arc::new(RwLock::new(String::new())),
+        open_reads: Arc::new(AtomicUsize::new(0)),
+    };
+    for _ in 0..3 {
+        assert!(matches!(line(&w, "open/gone"), Err(Error::Endpoint(_))));
+    }
+    assert_eq!(logged(), before + 1, "logged once when first found");
+    *found.write().unwrap() = Some(OPEN_NAMES.into());
+    assert!(matches!(line(&w, "open/gone"), Err(Error::Gone(_))));
+    *found.write().unwrap() = None;
+    for _ in 0..3 {
+        assert!(matches!(line(&w, "open/gone"), Err(Error::Endpoint(_))));
+    }
+    assert_eq!(logged(), before + 2, "and again after a read in between");
+}
+
+/// Round three, point 2: a question about the past keeps its table apart from the
+/// current one, so the next current lookup does not parse again, and a bad past table
+/// writes no line that says the namespace is refused now.
+#[test]
+fn a_question_about_the_past_leaves_the_current_table_kept() {
+    let past = OPEN_NAMES.replace("row.example/ab", "row.example/then");
+    for cacheable in [false, true] {
+        let tenant = format!("past-{cacheable}.example");
+        let me = Capability::scoped([tenant_scope(&tenant).unwrap()]);
+        let w = world_past(REGISTRY, OPEN_NAMES, cacheable, (REGISTRY, &past));
+        let now = |path: &str| issue(&w.kernel, "urn:name:resolve", &[("path", path)], &me);
+        let then = |path: &str| {
+            issue(
+                &w.kernel,
+                "urn:name:resolve",
+                &[("path", path), ("as-of", "2026-01-01")],
+                &me,
+            )
+        };
+        assert!(now("open/a/b").unwrap().contains("row.example/ab"));
+        assert!(now("open/x/y/z").unwrap().contains("row:x/y/z"));
+        for i in 0..3 {
+            assert!(then("open/a/b").unwrap().contains("row.example/then"));
+            let parsed = ikigai_name::table::parses_on_this_thread();
+            assert!(now(&format!("open/n{i}")).unwrap().contains("open.example"));
+            assert_eq!(
+                ikigai_name::table::parses_on_this_thread(),
+                parsed,
+                "cacheable {cacheable}: a current lookup after one about the past parses nothing"
+            );
+        }
+    }
+
+    // A bad past table: refused as of that date, and the log says nothing of now.
+    let me = Capability::scoped([tenant_scope("bad-past.example").unwrap()]);
+    let bad = r#"{"rows":[{"name":"a","retired":""}]}"#;
+    let w = world_past(REGISTRY, OPEN_NAMES, false, (REGISTRY, bad));
+    let logged = ikigai_name::table::logged_on_this_thread().len();
+    let err = issue(
+        &w.kernel,
+        "urn:name:resolve",
+        &[("path", "open/a/b"), ("as-of", "2026-01-01")],
+        &me,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(&err, Error::Endpoint(m) if m.contains("is refused")),
+        "{err:?}"
+    );
+    let lines = ikigai_name::table::logged_on_this_thread();
+    assert!(
+        lines[logged..]
+            .iter()
+            .all(|l| !l.contains("bad-past.example") || l.contains("as of")),
+        "{lines:?}"
+    );
+    let now = issue(&w.kernel, "urn:name:resolve", &[("path", "open/a/b")], &me).unwrap();
+    assert!(now.contains("row:a/b"), "{now}");
+}
+
+/// Round three, point 3: a past table is held to today's ceiling in every face, though
+/// the past registry set none.
+#[test]
+fn a_past_table_is_held_to_todays_ceiling_in_every_face() {
+    let today = REGISTRY.replace(
+        r#"{"namespaces""#,
+        r#"{"limits":{"max_table_bytes":64},"namespaces""#,
+    );
+    let me = Capability::scoped([tenant_scope("past-ceiling.example").unwrap()]);
+    let w = world_past(&today, EXACT_NAMES, false, (REGISTRY, OPEN_NAMES));
+    let at = ("as-of", "2026-01-01");
+    let faces: [(&str, Vec<(&str, &str)>); 3] = [
+        ("urn:name:resolve", vec![("path", "open/a/b"), at]),
+        ("urn:name:resolution:iri:open/a/b", vec![at]),
+        ("urn:name:document", vec![("path", "open/a/b"), at]),
+    ];
+    for (face, args) in faces {
+        let mut request = Request::new(Verb::Source, Iri::parse(face).unwrap());
+        for (name, value) in &args {
+            request = request.with_arg(*name, ArgRef::Inline(value.as_bytes().to_vec()));
+        }
+        let got = block_on(w.kernel.issue(request, &me));
+        assert!(
+            matches!(&got, Err(Error::Endpoint(m)) if m.contains("is refused")),
+            "{face}: {:?}",
+            got.map(|r| String::from_utf8_lossy(&r.bytes).into_owned())
+        );
+    }
+}
+
+/// Round three, point 4: a change of strategy is held to the rule a redirect is: it
+/// names `table=` empty (and `names=any` where the entry is exact), or is refused and
+/// writes nothing, so a name the table retires stays 410 after any later update.
+#[test]
+fn a_change_of_strategy_keeps_the_table_or_refuses() {
+    let w = world();
+    let owner = Capability::scoped([admin_scope("open")]);
+    let before = w.registry.read().unwrap().clone();
+    let hosted = [
+        ("prefix", "open"),
+        ("strategy", "hosted"),
+        ("source", "urn:test:exact-names"),
+    ];
+    let err = sink(&w, "urn:name:admin", &hosted, &owner).unwrap_err();
+    assert!(
+        matches!(&err, Error::InvalidArgument { name, detail } if name == "table"
+            && detail.contains("urn:test:open-names") && detail.contains("nothing was written")
+            && detail.contains("table= with no value")),
+        "{err:?}"
+    );
+    assert_eq!(*w.registry.read().unwrap(), before, "nothing written");
+    // The second step of the two finds the table still there.
+    let redirect = [
+        ("prefix", "open"),
+        ("strategy", "redirect"),
+        ("target", "https://open.example/"),
+    ];
+    assert!(sink(&w, "urn:name:admin", &redirect, &owner).is_err());
+    assert!(matches!(line(&w, "open/gone").unwrap_err(), Error::Gone(_)));
+
+    for strategy in [
+        vec![
+            ("strategy", "mirror"),
+            ("origin", "https://mirror.example/"),
+        ],
+        vec![("strategy", "content"), ("entries", "{}")],
+    ] {
+        let mut args = vec![("prefix", "open")];
+        args.extend(strategy);
+        let err = sink(&w, "urn:name:admin", &args, &owner).unwrap_err();
+        assert!(
+            matches!(&err, Error::InvalidArgument { name, .. } if name == "table"),
+            "{args:?}: {err:?}"
+        );
+    }
+    assert_eq!(*w.registry.read().unwrap(), before, "nothing written");
+
+    // An exact namespace also says names=any.
+    let exact = Capability::scoped([admin_scope("exact")]);
+    let args = [
+        ("prefix", "exact"),
+        ("strategy", "hosted"),
+        ("source", "urn:test:exact-names"),
+        ("table", ""),
+    ];
+    let err = sink(&w, "urn:name:admin", &args, &exact).unwrap_err();
+    assert!(
+        matches!(&err, Error::InvalidArgument { name, .. } if name == "names"),
+        "{err:?}"
+    );
+
+    // Said outright, the table goes.
+    let mut dropped = hosted.to_vec();
+    dropped.push(("table", ""));
+    assert_eq!(
+        sink(&w, "urn:name:admin", &dropped, &owner).unwrap(),
+        "updated open\n"
     );
 }

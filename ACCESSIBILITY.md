@@ -59,7 +59,8 @@ claim. Adapted from the [ACCESSIBILITY.md template](https://github.com/mgifford/
   namespace "x"`. A refused or unreadable table answers anyone asking a name under it with
   only `name: the table <iri> of the namespace "x" is refused, so no name under it is
   answered until its owner fixes it`, and never quotes a row. Its owner, `--check` and the
-  server's log (one line: `ikigai-name: [tenant <host>: ]name: the table <iri> of the
+  server's log (one line when the refusal is first found, never for a table read as of a
+  date: `ikigai-name: [tenant <host>: ]name: the table <iri> of the
   namespace "x" is refused, so no name under it is answered until it is fixed: <why>`) read
   why, naming the row by its place and its name, for example `row 2 ("a") repeats a name
   an earlier row holds`, `row 1 ("a b") holds a space in its name, which no plain request
@@ -70,8 +71,10 @@ claim. Adapted from the [ACCESSIBILITY.md template](https://github.com/mgifford/
   A control character in a quoted name is written escaped (`"a\nb"`), so a refusal is
   always one line. An update through `urn:name:admin` that would drop a table or `names:
   exact` is refused, naming the field and the table, saying that nothing was written, and
-  giving the two ways on (`Send table=<iri> to keep it, or table= with no value to drop
-  it`). The documentation face for an exact namespace with no target says `name: "x"
+  giving the ways on (`Send table=<iri> to keep it, or table= with no value to drop
+  it`; for a change to another strategy, `A hosted namespace has no table: send table=
+  with no value to drop it and change the strategy`, and for `names`, `Send names=any to
+  drop it and change the strategy`). The documentation face for an exact namespace with no target says `name: "x"
   answers only the names its owner lists, each a redirect to where its owner serves it —
   documentation lives there`. A delegation log that is refused (`src/delegation.rs`) names the namespace and the record
   by its number, and says why (`name: the delegation log for "x" is refused: record 1 is not

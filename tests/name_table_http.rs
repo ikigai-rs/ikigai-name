@@ -277,6 +277,27 @@ fn a_missing_table_is_a_500_and_never_a_404() {
     assert_eq!(r.status, 500, "{}", r.body);
     assert!(r.body.contains("no-such.names.json"), "{}", r.body);
     assert_eq!(s.get("/plain/x", None).status, 302);
+    // The reason goes to the log once, when it is first found ...
+    assert_eq!(s.get("/missing/other", None).status, 500);
+    let refusals = || {
+        std::fs::read_to_string(s.root.join("server.log"))
+            .unwrap()
+            .lines()
+            .filter(|l| {
+                l.contains("no-such.names.json")
+                    && l.contains("\"missing\"")
+                    && l.contains("cannot be read")
+            })
+            .count()
+    };
+    assert_eq!(refusals(), 1, "logged once");
+    // ... and again only after the table has been read in between.
+    std::fs::write(s.root.join("no-such.names.json"), EXACT).unwrap();
+    assert_eq!(s.get("/missing/held", None).status, 302);
+    std::fs::remove_file(s.root.join("no-such.names.json")).unwrap();
+    assert_eq!(s.get("/missing/held", None).status, 500);
+    assert_eq!(s.get("/missing/held", None).status, 500);
+    assert_eq!(refusals(), 2, "logged again after a read in between");
 }
 
 #[test]
