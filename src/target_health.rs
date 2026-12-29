@@ -59,7 +59,10 @@ fn targets(ns: &Namespace) -> Result<Vec<String>> {
             detail: format!("name: {:?} is not a redirect namespace", ns.prefix),
         });
     };
-    let mut bases = BTreeSet::from([target.clone()]);
+    // An exact namespace may name no target, and there is nothing to check at "".
+    let mut bases: BTreeSet<String> = std::iter::once(target.clone())
+        .filter(|target| !target.is_empty())
+        .collect();
     for rule in rules {
         bases.insert(
             rule.target

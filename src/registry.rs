@@ -52,6 +52,11 @@ impl Names {
     }
 }
 
+/// A redirect's `names`, where `null` is the default, as if it were left out.
+fn names_or_null<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Names, D::Error> {
+    Ok(Option::<Names>::deserialize(d)?.unwrap_or_default())
+}
+
 /// How a claimed namespace produces its answer.
 ///
 /// The three cases are why this is a resolver rather than a redirector: a
@@ -73,7 +78,9 @@ pub enum Strategy {
     /// The owner serves it themselves; we answer with a redirect to `target`, or
     /// to where the first matching rule says.
     Redirect {
-        /// Where the owner serves it, when no rule matches.
+        /// Where the owner serves it, when no row and no rule matches. Empty, and
+        /// unused, when `names` is `exact`.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
         target: String,
         /// The status a redirect answers with, unless a rule says otherwise.
         #[serde(default)]
@@ -81,6 +88,18 @@ pub enum Strategy {
         /// How to reshape a path, in order: the first that matches answers.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         rules: Vec<Rule>,
+        /// The document holding this namespace's table of names, read through the
+        /// kernel (see [`table`](crate::table)). An exact row answers before any rule.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        table: Option<String>,
+        /// `exact`: a name with no row and no rule is not held, and `target` is not
+        /// used. Omitted means `any`: the namespace's `target` answers it.
+        #[serde(
+            default,
+            deserialize_with = "names_or_null",
+            skip_serializing_if = "Names::is_any"
+        )]
+        names: Names,
     },
     /// A cached copy is served, but `origin` remains the source of truth, so
     /// the namespace survives its origin going dark.
@@ -193,15 +212,52 @@ pub struct Redirection<'a> {
     pub status: RedirectStatus,
     /// The `match` of the rule that answered, or `None` for the namespace's target.
     pub rule: Option<&'a str>,
+    /// The name of the table row that answered, if one did.
+    pub row: Option<String>,
+}
+
+/// What a `redirect` namespace answers for one path, once its table is read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Redirected<'a> {
+    /// A redirect: a row's, a rule's, or the namespace's target.
+    To(Redirection<'a>),
+    /// A row retires the name, with its reason: HTTP answers 410.
+    Retired {
+        /// The row's name.
+        row: String,
+        /// Why it was retired.
+        reason: String,
+    },
+    /// `names` is `exact` and neither a row nor a rule holds the name.
+    NotHeld,
 }
 
 impl Namespace {
     /// Where this namespace sends `path`, or `None` if it is not a `redirect`.
+    ///
+    /// No table is consulted: a namespace naming one is answered as if its table were
+    /// empty. [`Namespace::redirected`] is the answer with the table read.
     pub fn redirection(&self, path: &str) -> Option<Redirection<'_>> {
+        match self.redirected(path, None)? {
+            Redirected::To(found) => Some(found),
+            Redirected::Retired { .. } | Redirected::NotHeld => None,
+        }
+    }
+
+    /// What this namespace answers for `path` given its `table`, or `None` if it is not
+    /// a `redirect`. An exact row first, then the rules in order, then the target,
+    /// unless `names` is `exact`. A stored delegation head answers before all of them.
+    pub fn redirected(
+        &self,
+        path: &str,
+        table: Option<&crate::table::Table>,
+    ) -> Option<Redirected<'_>> {
         let Strategy::Redirect {
             target,
             status,
             rules,
+            names,
+            ..
         } = &self.strategy
         else {
             return None;
@@ -214,10 +270,28 @@ impl Namespace {
         if let Some(head) = &self.head {
             // The holder's resolver keeps the path below the prefix, joined the way a
             // rule joins a capture.
-            return Some(Redirection {
+            return Some(Redirected::To(Redirection {
                 target: crate::rules::append_path(&head.resolver, below),
                 status: *status,
                 rule: None,
+                row: None,
+            }));
+        }
+        if let Some((key, row)) = table.and_then(|table| table.get(below)) {
+            return Some(match row {
+                crate::table::Answer::To {
+                    target,
+                    status: own,
+                } => Redirected::To(Redirection {
+                    target: target.clone(),
+                    status: own.unwrap_or(*status),
+                    rule: None,
+                    row: Some(key.to_string()),
+                }),
+                crate::table::Answer::Retired(reason) => Redirected::Retired {
+                    row: key.to_string(),
+                    reason: reason.clone(),
+                },
             });
         }
         let answered = rules.iter().find_map(|rule| {
@@ -225,13 +299,19 @@ impl Namespace {
                 target,
                 status: rule.status.unwrap_or(*status),
                 rule: Some(rule.pattern.as_str()),
+                row: None,
             })
         });
-        Some(answered.unwrap_or_else(|| Redirection {
-            target: target.clone(),
-            status: *status,
-            rule: None,
-        }))
+        Some(match answered {
+            Some(found) => Redirected::To(found),
+            None if *names == Names::Exact => Redirected::NotHeld,
+            None => Redirected::To(Redirection {
+                target: target.clone(),
+                status: *status,
+                rule: None,
+                row: None,
+            }),
+        })
     }
 }
 
@@ -247,6 +327,21 @@ pub struct Limits {
     /// Largest document this host will serve, in bytes.
     #[serde(default = "default_max_document_bytes")]
     pub max_document_bytes: usize,
+    /// Largest table of names this host will read, in bytes (see [`crate::table`]).
+    #[serde(
+        default = "default_max_table_bytes",
+        skip_serializing_if = "is_default_max_table_bytes"
+    )]
+    pub max_table_bytes: usize,
+}
+
+fn is_default_max_table_bytes(bytes: &usize) -> bool {
+    *bytes == default_max_table_bytes()
+}
+
+/// 16 MiB: room for far more than 100,000 rows of ordinary names and targets.
+fn default_max_table_bytes() -> usize {
+    16 * 1024 * 1024
 }
 
 /// 8 MiB — far above any vocabulary (ResMUD core is ~4 KB) and far below what
@@ -259,6 +354,7 @@ impl Default for Limits {
     fn default() -> Self {
         Limits {
             max_document_bytes: default_max_document_bytes(),
+            max_table_bytes: default_max_table_bytes(),
         }
     }
 }
@@ -323,6 +419,9 @@ pub enum ClaimError {
     BadContent(String),
     /// A recovery pin or stored head the registry cannot hold. Carries the clause saying why.
     BadDelegation(String),
+    /// A redirect's `table`, or its `names`, that the registry cannot hold. Carries the
+    /// clause saying why.
+    BadTable(String),
 }
 
 impl std::fmt::Display for ClaimError {
@@ -357,6 +456,7 @@ impl std::fmt::Display for ClaimError {
             ),
             ClaimError::BadContent(reason) => f.write_str(reason),
             ClaimError::BadDelegation(reason) => f.write_str(reason),
+            ClaimError::BadTable(reason) => f.write_str(reason),
         }
     }
 }
@@ -513,9 +613,37 @@ impl Strategy {
                 None => Err(ClaimError::BadUpstream(upstream.clone())),
             };
         }
-        let Strategy::Redirect { rules, .. } = self else {
+        let Strategy::Redirect {
+            rules,
+            target,
+            names,
+            table,
+            ..
+        } = self
+        else {
             return Ok(());
         };
+        match names {
+            Names::Terms => {
+                return Err(ClaimError::BadTable(
+                    "a redirect's names must be any or exact, and \"terms\" is not one of them"
+                        .into(),
+                ))
+            }
+            Names::Any if target.is_empty() => {
+                return Err(ClaimError::BadTable(
+                    "it names no target, which only a namespace with \"names\": \"exact\" may leave out".into(),
+                ))
+            }
+            _ => {}
+        }
+        if let Some(table) = table {
+            if ikigai_core::Iri::parse(table).is_err() {
+                return Err(ClaimError::BadTable(format!(
+                    "its table {table:?} is not an IRI the kernel can read"
+                )));
+            }
+        }
         for (place, rule) in rules.iter().enumerate() {
             rule.check().map_err(|reason| ClaimError::BadRule {
                 rule: place + 1,
@@ -558,6 +686,21 @@ fn refuse_by_name(raw: &serde_json::Value) -> Option<LoadError> {
 }
 
 fn redirect_refusal(entry: &serde_json::Value) -> Option<ClaimError> {
+    // `null` is as if the key were left out, for `names` and `table` alike.
+    if let Some(value) = entry.get("names").filter(|v| !v.is_null()) {
+        if !matches!(value.as_str(), Some("any" | "exact")) {
+            return Some(ClaimError::BadTable(format!(
+                "a redirect's names must be any or exact, and {value} is not one of them"
+            )));
+        }
+    }
+    if let Some(value) = entry.get("table").filter(|v| !v.is_null()) {
+        if !value.is_string() {
+            return Some(ClaimError::BadTable(format!(
+                "its table must be the IRI of a document, and {value} is not one"
+            )));
+        }
+    }
     if let Some(status) = entry.get("status") {
         if status_from_json(status).is_none() {
             return Some(ClaimError::BadStatus(status_refusal(status)));
@@ -1034,6 +1177,8 @@ mod tests {
                     prefix: "acme".into(),
                     owner: "urn:cap:name:admin:acme".into(),
                     strategy: Strategy::Redirect {
+                        table: None,
+                        names: Default::default(),
                         target: "https://acme.example/ns".into(),
                         status: RedirectStatus::default(),
                         rules: vec![Rule {
@@ -1356,6 +1501,8 @@ mod tests {
                 prefix: "acme".into(),
                 owner: "o".into(),
                 strategy: Strategy::Redirect {
+                    table: None,
+                    names: Default::default(),
                     target: "https://acme.example/".into(),
                     status: RedirectStatus::default(),
                     rules: vec![Rule {
@@ -1388,6 +1535,8 @@ mod tests {
             prefix: "acme/vocab".into(),
             owner: "o".into(),
             strategy: Strategy::Redirect {
+                table: None,
+                names: Default::default(),
                 target: "https://acme.example/ns".into(),
                 status: status(307).expect("a status"),
                 rules: vec![
@@ -1470,6 +1619,7 @@ mod tests {
             namespaces: vec![hosted("resmud"), hosted("acme"), hosted("acme-labs")],
             limits: Limits {
                 max_document_bytes: 4096,
+                ..Limits::default()
             },
             unclaimed: None,
             gateway: None,

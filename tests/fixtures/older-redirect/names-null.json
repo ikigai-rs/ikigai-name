@@ -1,0 +1,18 @@
+{
+  "namespaces": [
+    {
+      "prefix": "acme",
+      "owner": "urn:cap:name:admin:acme",
+      "strategy": "redirect",
+      "target": "https://old.example/",
+      "names": null,
+      "table": null
+    },
+    {
+      "prefix": "other",
+      "owner": "urn:cap:name:admin:other",
+      "strategy": "redirect",
+      "target": "https://other.example/"
+    }
+  ]
+}

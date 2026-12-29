@@ -24,7 +24,8 @@ const REGISTRY: &str = r#"{"namespaces":[
   {"prefix":"gone","owner":"urn:cap:name:admin:gone","strategy":"retired","reason":"ended"},
   {"prefix":"exact","owner":"urn:cap:name:admin:exact","strategy":"hosted","source":"urn:test:vocab","names":"exact","documents":["exact/core"]},
   {"prefix":"terms/","owner":"urn:cap:name:admin:terms","strategy":"hosted","source":"urn:test:terms","names":"terms"},
-  {"prefix":"big","owner":"urn:cap:name:admin:big","strategy":"hosted","source":"urn:test:big"}
+  {"prefix":"big","owner":"urn:cap:name:admin:big","strategy":"hosted","source":"urn:test:big"},
+  {"prefix":"tabled","owner":"urn:cap:name:admin:tabled","strategy":"redirect","names":"exact","table":"urn:test:tabled-names"}
 ],"limits":{"max_document_bytes":64}}"#;
 
 const VOCAB: &str = "<urn:a> <urn:b> <urn:c> .\n";
@@ -203,6 +204,15 @@ fn bound(space: ikigai_core::EndpointSpace, store: &Store) -> ikigai_core::Endpo
                 Ok(Representation::new(
                     ReprType::new("text/turtle"),
                     vec![b'x'; 65],
+                ))
+            }),
+        )
+        .bind(
+            Exact::new("urn:test:tabled-names"),
+            FnEndpoint::new("tabled-names", |_: &Invocation<'_>| {
+                Ok(json(
+                    r#"{"rows":[{"name":"row","target":"https://row.example/"},
+                    {"name":"gone","retired":"withdrawn"}]}"#,
                 ))
             }),
         )
@@ -1395,4 +1405,32 @@ fn monthly_reports_read_only_stored_counts_and_require_every_owner() {
     let report = w.read(target, &Capability::root()).unwrap();
     assert!(text(&report).contains("namespace: \"resmud\"\tactive names: 1"));
     assert_eq!(w.store.writes.load(Ordering::SeqCst), writes);
+}
+
+/// A table's names in the counts (ledger #5412): a row counts as resolved and is no
+/// miss; a retired row and a name the table does not hold are misses, and neither is
+/// resolved. In both faces, and once stored.
+#[test]
+fn a_table_counts_a_row_as_resolved_and_a_retired_or_unheld_name_as_a_miss() {
+    let w = World::new();
+    for _ in 0..2 {
+        w.resolve("tabled/row").unwrap();
+        w.doc("tabled/row").unwrap();
+        w.resolve("tabled/gone").unwrap_err();
+        w.doc("tabled/gone").unwrap_err();
+        w.resolve("tabled/unheld").unwrap_err();
+        w.doc("tabled/unheld").unwrap_err();
+    }
+    let miss = partition_target("miss", "tabled", "2026-11");
+    for stored in [false, true] {
+        if stored {
+            w.flush().unwrap();
+        }
+        assert_eq!(w.count("tabled", "2026-11"), "1\n", "stored {stored}");
+        assert_eq!(
+            text(&w.read(&miss, &Capability::root()).unwrap()),
+            "2\n",
+            "stored {stored}: the retired row and the unheld name, not the row"
+        );
+    }
 }
