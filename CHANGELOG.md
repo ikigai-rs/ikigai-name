@@ -58,6 +58,9 @@
   of answering), or stay on this version. And an older binary **drops `table` and `names`
   for good** the next time it writes the registry (a claim, an admin update or a
   re-point): put them back by hand after returning to this version.
+- Registries with one entry per name load faster (ledger #5422). The resolver checks
+  neighboring prefixes in segment order and reuses recent results when the registry
+  bytes match. An edit still takes effect on the next read.
 - The standalone server answers names of up to 16 path segments (ledger #5411). It had routes for
   one and two, so `GET /catalog/item/2019/42` was `404` although a rule matched it. A hosted
   namespace, a redirect with rules and a retired one all answer at any of these

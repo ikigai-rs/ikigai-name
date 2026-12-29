@@ -673,7 +673,7 @@ pub(crate) async fn resolve_in(
     // The ceilings are this deployment's today, whatever a past file allowed, as for
     // the document (see `crate::document`); which namespace meant what is the past's.
     let limits = match &at {
-        Some(_) => crate::load(inv).await?.limits,
+        Some(_) => crate::load(inv).await?.limits.clone(),
         None => registry.limits.clone(),
     };
     let ceiling = limits.max_document_bytes;

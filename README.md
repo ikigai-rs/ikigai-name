@@ -116,12 +116,16 @@ merely forbidden, it is unrepresentable, so **resolution never arbitrates and
 two tenants cannot answer for the same IRI**.
 
 Loading the file enforces the same rule. The registry is hand-edited, and a
-hand can write `resmud` and `resmud/core` side by side, so the loader rebuilds
-the registry by claiming each entry in turn — the one claim rule, not a second
-copy of it — and refuses the **whole** file at the first entry that rule would
-refuse, naming both prefixes. A bad registry is a configuration error of the
-same shape as malformed JSON: nothing in it is served, rather than a partial
-registry that would arbitrate by file order.
+hand can write `resmud` and `resmud/core` side by side, so the loader checks
+each entry against its neighbors in an ordered set of accepted prefixes.
+It refuses the **whole** file at the first conflict and names the same two
+prefixes as successive claims in file order.
+
+The resolver still reads the source on each load. It shares the parsed registry
+or its refusal for the 16 most recently used byte sequences in the process,
+plus one slot per registry served by the standalone server.
+An edit takes effect on the next read even if the file size and modification
+time stay the same. An evicted version is parsed again if requested.
 
 Comparison is segment-wise, never textual: `acme` contains `acme/vocab` and is
 unrelated to `acmecorp`.

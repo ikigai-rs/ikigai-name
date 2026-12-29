@@ -19,10 +19,9 @@
 //! "Unrepresentable" has to hold for a registry that arrives from a file as
 //! much as for one built by claims — the operator edits the file by hand, and a
 //! hand can write `resmud` and `resmud/core` side by side. So [`Registry::from_json`]
-//! does not merely parse: it rebuilds the registry by claiming each entry in
-//! turn, through the same [`Registry::claim`], and refuses the **whole** file
-//! at the first entry the claim rule would have refused. There is one rule,
-//! not a load rule and a claim rule that must be kept in step.
+//! checks entries in file order, indexing accepted prefixes to find conflicts.
+//! The first refusal still names the same pair as successive calls to
+//! [`Registry::claim`].
 
 pub use crate::content::{ContentEntry, Entries};
 use crate::git::repository_refusal;
@@ -31,6 +30,8 @@ use crate::iri::name_segments;
 use crate::rules::{status_from_json, status_refusal};
 pub use crate::rules::{RedirectStatus, Rule};
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeSet, VecDeque};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// The names a hosted namespace answers.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -723,18 +724,79 @@ fn redirect_refusal(entry: &serde_json::Value) -> Option<ClaimError> {
     })
 }
 
+fn may_claim(namespaces: &[Namespace], prefix: &str) -> Result<(), ClaimError> {
+    if segments(prefix).is_empty() {
+        return Err(ClaimError::Empty);
+    }
+    if prefix.starts_with('-') {
+        return Err(ClaimError::ReservedPrefix);
+    }
+    match namespaces.iter().find(|ns| overlaps(&ns.prefix, prefix)) {
+        Some(existing) => Err(ClaimError::Overlaps(existing.prefix.clone())),
+        None => Ok(()),
+    }
+}
+
+type Snapshot = Result<Arc<Registry>, Arc<LoadError>>;
+
+struct Source {
+    bytes: Box<[u8]>,
+    parsed: OnceLock<Snapshot>,
+}
+
+// A redirect probe can visit every tenant in turn. Leave room for a
+// complete pass plus recent edits and historical versions.
+const EXTRA_VERSIONS: usize = 16;
+static CACHE: Mutex<RegistryCache> = Mutex::new(RegistryCache::new());
+
+struct RegistryCache {
+    recent: VecDeque<Arc<Source>>,
+    capacity: usize,
+}
+
+impl RegistryCache {
+    const fn new() -> Self {
+        Self {
+            recent: VecDeque::new(),
+            capacity: EXTRA_VERSIONS,
+        }
+    }
+
+    fn source(&mut self, bytes: &[u8]) -> Arc<Source> {
+        let source = match self.recent.iter().position(|s| &*s.bytes == bytes) {
+            Some(i) => self.recent.remove(i).expect("position in queue"),
+            None => Arc::new(Source {
+                bytes: bytes.into(),
+                parsed: OnceLock::new(),
+            }),
+        };
+        self.recent.push_front(source.clone());
+        self.recent.truncate(self.capacity);
+        source
+    }
+}
+
+impl Source {
+    // Initialize once per version, outside the queue lock.
+    fn load(&self) -> Snapshot {
+        self.parsed
+            .get_or_init(|| {
+                Registry::from_json(&self.bytes)
+                    .map(Arc::new)
+                    .map_err(Arc::new)
+            })
+            .clone()
+    }
+}
+
 impl Registry {
     /// Parse a registry from its JSON representation, refusing the whole file
     /// if any two entries overlap.
     ///
-    /// Overlap is checked by **claiming each entry in turn** into an empty
-    /// registry, so the file is held to exactly the rule [`Registry::claim`]
-    /// applies — the same predicate, not a second one that could drift. A
-    /// refusal is a typed [`LoadError::Refused`] naming both prefixes, and
-    /// nothing from the file is served: a bad registry is a configuration
-    /// error of the same shape as malformed JSON, and a partially-served one
-    /// would arbitrate by file order, which is the thing this module exists
-    /// not to do.
+    /// Accepted prefixes are disjoint. In segment order an ancestor can
+    /// only be the immediate predecessor, and any descendants start at
+    /// the lower bound. On the first conflict only, scan in file order
+    /// to name the earliest claim, even when several descendants exist.
     ///
     /// A status or a rule that is wrong is refused the same way, naming the
     /// namespace and the rule rather than a position in the file.
@@ -769,19 +831,49 @@ impl Registry {
         {
             return Err(LoadError::Gateway(why));
         }
-        let mut registry = Registry {
-            namespaces: Vec::with_capacity(parsed.namespaces.len()),
-            limits: parsed.limits,
-            unclaimed: parsed.unclaimed,
-            gateway: parsed.gateway,
-        };
-        for namespace in parsed.namespaces {
-            let prefix = namespace.prefix.clone();
-            registry
-                .claim(namespace)
-                .map_err(|error| LoadError::Refused { prefix, error })?;
+        let mut accepted = BTreeSet::<(bool, Vec<String>)>::new();
+        for (i, namespace) in parsed.namespaces.iter().enumerate() {
+            let prefix = &namespace.prefix;
+            let key = name_segments(prefix);
+            let conflict = accepted
+                .range(..&key)
+                .next_back()
+                .is_some_and(|(iri, parts)| *iri == key.0 && key.1.starts_with(parts))
+                || accepted
+                    .range(&key..)
+                    .next()
+                    .is_some_and(|(iri, parts)| *iri == key.0 && parts.starts_with(&key.1));
+            let earlier = if conflict {
+                &parsed.namespaces[..i]
+            } else {
+                &[]
+            };
+            may_claim(earlier, prefix)
+                .and_then(|()| namespace.check())
+                .map_err(|error| LoadError::Refused {
+                    prefix: prefix.clone(),
+                    error,
+                })?;
+            accepted.insert(key);
         }
-        Ok(registry)
+        Ok(parsed)
+    }
+
+    /// Share a validated snapshot or its refusal across readers of identical
+    /// bytes. Callers must still obtain the source under their own authority.
+    pub fn cached(bytes: &[u8]) -> Result<Arc<Self>, Arc<LoadError>> {
+        let source = CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .source(bytes);
+        source.load()
+    }
+
+    /// Allow the standalone server to retain all its tenants during a redirect probe.
+    #[cfg(feature = "server")]
+    pub fn reserve_for_tenants(count: usize) {
+        let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        cache.capacity = cache.capacity.max(count.saturating_add(EXTRA_VERSIONS));
     }
 
     /// The namespace claiming `name` — a path, or a `urn:` or `tag:` IRI — if any.
@@ -805,20 +897,7 @@ impl Registry {
     /// user commits to a name — refusing a permanent identifier *after* someone
     /// has designed around it is the expensive order to do this in.
     pub fn may_claim(&self, prefix: &str) -> Result<(), ClaimError> {
-        if segments(prefix).is_empty() {
-            return Err(ClaimError::Empty);
-        }
-        if prefix.starts_with('-') {
-            return Err(ClaimError::ReservedPrefix);
-        }
-        match self
-            .namespaces
-            .iter()
-            .find(|ns| overlaps(&ns.prefix, prefix))
-        {
-            Some(existing) => Err(ClaimError::Overlaps(existing.prefix.clone())),
-            None => Ok(()),
-        }
+        may_claim(&self.namespaces, prefix)
     }
 
     /// Claim `prefix`, or refuse with the reason.
@@ -857,6 +936,92 @@ mod tests {
             namespaces: prefixes.iter().map(|p| hosted(p)).collect(),
             ..Registry::default()
         }
+    }
+
+    #[test]
+    fn indexed_load_matches_successive_claims_on_random_registries() {
+        // Reproducible xorshift draws, including aliases and unrelated siblings.
+        let mut seed = 5422_u32;
+        let mut draw = |bound| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed % bound
+        };
+        for _ in 0..1000 {
+            let mut input = Registry::default();
+            for _ in 0..draw(40) {
+                let a = draw(16);
+                let b = draw(8);
+                let prefix = match draw(16) {
+                    0 => "///".into(),
+                    1 => "-reserved".into(),
+                    2 => format!("urn:urnid:A{a}:"),
+                    3..=5 => format!("tag:urnid.org,2026:a{a}:{b}"),
+                    6 => format!("a{a}"),
+                    7 => format!("/a{a}//{b}/"),
+                    8 => format!("a{a}/{b}/child"),
+                    _ => format!("a{a}/{b}"),
+                };
+                input.namespaces.push(hosted(&prefix));
+            }
+            let json = serde_json::to_vec(&input).unwrap();
+            let mut expected = Registry::default();
+            let outcome = input.namespaces.into_iter().try_for_each(|ns| {
+                let prefix = ns.prefix.clone();
+                expected
+                    .claim(ns)
+                    .map_err(|error| LoadError::Refused { prefix, error }.to_string())
+            });
+            assert_eq!(
+                Registry::from_json(&json).map_err(|e| e.to_string()),
+                outcome.map(|()| expected),
+                "{}",
+                String::from_utf8_lossy(&json)
+            );
+        }
+    }
+
+    #[test]
+    fn a_parent_conflicts_with_the_first_child_in_file_order() {
+        let json = serde_json::to_vec(&registry(&["a/z", "a/b", "a"])).unwrap();
+        assert!(matches!(Registry::from_json(&json),
+            Err(LoadError::Refused { prefix, error: ClaimError::Overlaps(first) })
+            if prefix == "a" && first == "a/z"));
+    }
+
+    #[test]
+    fn a_tenant_pass_reuses_every_source_and_edits_evict_the_oldest() {
+        let mut cache = RegistryCache::new();
+        let tenants = 24u8;
+        cache.capacity += usize::from(tenants);
+        let sources: Vec<_> = (0..tenants).map(|n| cache.source(&[n])).collect();
+        for n in 0..tenants {
+            assert!(Arc::ptr_eq(&sources[n as usize], &cache.source(&[n])));
+        }
+        for n in 0..=EXTRA_VERSIONS {
+            cache.source(&[tenants, n as u8]);
+        }
+        assert_eq!(cache.recent.len(), cache.capacity);
+        assert!(!Arc::ptr_eq(&sources[0], &cache.source(&[0])));
+    }
+
+    #[test]
+    fn identical_bytes_share_successes_and_refusals_across_edits() {
+        let mut cache = RegistryCache::new();
+        let a = serde_json::to_vec(&registry(&["a"])).unwrap();
+        let b = serde_json::to_vec(&registry(&["b"])).unwrap();
+        let original = cache.source(&a).load().unwrap();
+        assert!(cache.source(&b).load().unwrap().lookup("b").is_some());
+        let failure = cache.source(b"{").load().unwrap_err();
+        assert!(Arc::ptr_eq(
+            &failure,
+            &cache.source(b"{").load().unwrap_err()
+        ));
+        assert!(Arc::ptr_eq(
+            &original,
+            &cache.source(&a.clone()).load().unwrap()
+        ));
     }
 
     /// The file is held to the rule a claim is: `-acme` would be administered by an

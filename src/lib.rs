@@ -134,20 +134,25 @@ const TEXT_PLAIN_UTF8: &str = "text/plain;charset=utf-8";
 /// [`REGISTRY_IRI`] to a different backing without touching this code — which
 /// is also the migration path to a real store when file-and-page-cache stops
 /// being enough.
-pub(crate) async fn load(inv: &Invocation<'_>) -> Result<Registry> {
-    Ok(load_versioned(inv).await?.0)
+pub(crate) async fn load(inv: &Invocation<'_>) -> Result<Arc<Registry>> {
+    Ok(read_registry(inv).await?.0)
 }
 
 /// Keep the exact Source representation's identity alongside the parsed data.
 /// Hashing reserialized JSON would change the token when formatting changes.
 pub(crate) async fn load_versioned(inv: &Invocation<'_>) -> Result<(Registry, ContentId)> {
+    let (registry, token) = read_registry(inv).await?;
+    Ok(((*registry).clone(), token))
+}
+
+async fn read_registry(inv: &Invocation<'_>) -> Result<(Arc<Registry>, ContentId)> {
     let iri = Iri::parse(REGISTRY_IRI).map_err(|e| Error::Endpoint(format!("name: {e}")))?;
     let repr = inv.source(&iri).await?;
     // Name the resource, since the operator edits it by hand and a bare
     // serde message gives no clue which file to open. Malformed JSON and an
     // overlapping pair of prefixes are the same failure here: a bad file, and
     // nothing from it is served.
-    Registry::from_json(&repr.bytes)
+    Registry::cached(&repr.bytes)
         .map(|registry| (registry, repr.content_id()))
         .map_err(|e| Error::Endpoint(format!("name: {REGISTRY_IRI} is not a valid registry: {e}")))
 }
@@ -186,7 +191,7 @@ pub(crate) fn resolve_path<'r>(
 
 /// The registry a read face answers from: as of the date it was asked about, or
 /// the current one.
-pub(crate) async fn load_at(inv: &Invocation<'_>, at: Option<&AsOf>) -> Result<Registry> {
+pub(crate) async fn load_at(inv: &Invocation<'_>, at: Option<&AsOf>) -> Result<Arc<Registry>> {
     match at {
         Some(at) => load_as_of(inv, at).await,
         None => load(inv).await,
@@ -213,7 +218,7 @@ pub fn registry_endpoint() -> AsyncFnEndpoint {
         Box::pin(async move {
             let at = as_of_arg(inv)?;
             let registry = load_at(inv, at.as_ref()).await?;
-            let body = serde_json::to_vec_pretty(&registry)
+            let body = serde_json::to_vec_pretty(&*registry)
                 .map_err(|e| Error::Endpoint(format!("name: {e}")))?;
             Ok(cacheable_unless_past(
                 Representation::new(ReprType::new(APPLICATION_JSON), body),
