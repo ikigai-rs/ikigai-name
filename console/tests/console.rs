@@ -1961,3 +1961,43 @@ fn cost_of_a_name_beside_a_table_of_twenty_thousand_rows() {
     }
     println!("one name outside the table: {:?}", at.elapsed() / 50);
 }
+
+#[test]
+fn a_trial_says_what_a_name_with_no_row_answers_today() {
+    let dir = dir();
+    let at = dir.0.join("domain").join(HOST);
+    std::fs::create_dir_all(&at).unwrap();
+    std::fs::write(
+        at.join("registry.json"),
+        json!({"namespaces": [
+            {"prefix": "id", "owner": "urn:cap:name:admin:id", "strategy": "redirect",
+             "target": "https://example.org/all/", "status": 302,
+             "table": "urn:file:id.names.json",
+             "rules": [{"match": "r/{x}", "target": "https://rule.example/{x}"}]}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(at.join("id.names.json"), r#"{"rows":[]}"#).unwrap();
+    let (store, _) = over(&dir);
+    for (name, today) in [
+        ("id/r/one", "https://rule.example/one"),
+        ("id/other", "https://example.org/all/"),
+    ] {
+        let plan = store
+            .trial(HOST, &point(name, "https://example.org/new"))
+            .unwrap()
+            .unwrap();
+        match &plan.before {
+            Some(Answer::Live { target, .. }) => assert_eq!(target, today),
+            other => panic!("{name}: {other:?}"),
+        }
+        assert!(
+            plan.warnings
+                .iter()
+                .any(|w| w.contains("undoing the row retires")),
+            "{:?}",
+            plan.warnings
+        );
+    }
+}

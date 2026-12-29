@@ -1551,6 +1551,16 @@ impl Store {
                 ));
                 continue;
             }
+            // With a delegation head the resolver answers from the head, and no row is read.
+            if namespace.head.is_some() {
+                left.push((
+                    prefix.to_string(),
+                    "its entry has a delegation head, so the resolver answers from the head and \
+                     not from this table"
+                        .to_string(),
+                ));
+                continue;
+            }
             let path = dir.join(file);
             let status = entry["status"]
                 .as_u64()
@@ -1758,8 +1768,31 @@ impl Store {
         if plan.before.as_ref() == Some(&plan.after) {
             return Ok(Ok(plan));
         }
-        // A row answers for its own name; an entry for every name below it too.
+        // A name with no row may answer today all the same, by its entry's rule or address: the
+        // resolver's own answer is what it answered before.
         let row = book.sheet_of(&plan.name).is_some();
+        if row && plan.before.is_none() && plan.undoes.is_none() {
+            let namespace = book.read.registry.lookup(&plan.name);
+            let today = namespace.and_then(|n| n.redirected(&plan.name, None));
+            if let Some(ikigai_name::registry::Redirected::To(to)) = today {
+                plan.warnings.push(format!(
+                    "{} answers today by its entry's {} ({}). A row takes the place of that \
+                     answer, and undoing the row retires the name, because a name is never freed.",
+                    plan.name,
+                    if to.rule.is_some() {
+                        "rule"
+                    } else {
+                        "own address"
+                    },
+                    to.target
+                ));
+                plan.before = Some(Answer::Live {
+                    target: to.target,
+                    status: to.status.code(),
+                });
+            }
+        }
+        // A row answers for its own name; an entry for every name below it too.
         let below = format!("{}/", plan.name);
         let mut count = 0;
         for name in self.asked(host)? {
