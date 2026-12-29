@@ -1,0 +1,29 @@
+[package]
+name = "ikigai-name-console"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
+description = "Pages and an API for the owner of a domain of persistent names: point a name, retire it, see what a change would do, and undo it."
+publish = false
+
+[lib]
+name = "ikigai_name_console"
+
+[dependencies]
+ikigai-core = "0.5.7"
+ikigai-fn = "0.13.0"
+ikigai-name = { path = ".." }
+# The page shell, the UI model's html face, the tokens and htmx.
+ikigai-ui = "0.7.0"
+ikigai-vocab = "0.5.7"
+ikigai-web = "0.7.0"
+# One console per folder. std has `File::try_lock` from Rust 1.89, and this workspace promises 1.88.
+rustix = { version = "1", features = ["fs"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time"] }
+
+[dev-dependencies]
+ikigai-conformance = "0.16.0"
+futures = "0.3"

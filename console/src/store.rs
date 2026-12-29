@@ -1,0 +1,1382 @@
+//! What the console keeps on disk, and the only code here that writes.
+//!
+//! ```text
+//! {root}/domain/{host}/registry.json    the resolver's own file: point `--tenant` at this folder
+//! {root}/console/{host}/domain.json     the domain's record: its state, since when, by whom
+//! {root}/console/{host}/change.jsonl    every change, one line each, never rewritten
+//! ```
+//!
+//! **One name is one registry entry** (`id/brian`), a `redirect` or a `retired` one, which is what
+//! every released resolver already reads. A name no entry covers is a 404 there.
+//!
+//! A write is prepared beside the registry, recorded in the history, and then renamed into place.
+//! The changes of one request are recorded together, each naming the last of them, and a request
+//! whose last change is not on disk never happened: it is not read, and the next write or start
+//! removes it. So a crash or a full disk leaves either the old registry and no record or, after
+//! [`Store::open`] has finished the rename, the new registry and its record.
+//!
+//! **An edit made to a registry by hand is seen, and never overwritten unread.** A name whose
+//! answer is not the one the history left has a version of its own, so a write that states the
+//! version read before the edit is refused, and so is one computed while the edit was saved.
+
+use std::collections::HashMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Seek as _, SeekFrom, Write as _};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
+
+use ikigai_core::{Error, Redirect, ReprType, Representation};
+use ikigai_name::admin::admin_scope;
+use ikigai_name::registry::{overlaps, Registry};
+use ikigai_name::rules::RedirectStatus;
+use rustix::fs::{flock, FlockOperation};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+/// The parts a name has, which is what the resolver's server routes: a longer name would be
+/// saved and answer 404.
+pub const MAX_SEGMENTS: usize = 2;
+/// The longest name, in characters.
+pub const MAX_NAME: usize = 200;
+/// The longest address a name points at.
+pub const MAX_TARGET: usize = 2048;
+/// The longest reason.
+pub const MAX_REASON: usize = 300;
+/// The most changes one request makes.
+pub const MAX_BATCH: usize = 1000;
+/// What a name answers with unless it says otherwise: 303, "see this other page about it".
+pub const DEFAULT_STATUS: u16 = 303;
+/// The statuses a name may answer with, and what each means to someone choosing.
+pub const STATUSES: [(u16, &str); 5] = [
+    (303, "Usual: the page is about the thing named (303)"),
+    (302, "It is here for now (302)"),
+    (
+        307,
+        "It is here for now, and a form post stays a post (307)",
+    ),
+    (301, "It moved for good, and browsers may remember it (301)"),
+    (308, "It moved for good, and a form post stays a post (308)"),
+];
+
+/// What a name answers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "lowercase")]
+pub enum Answer {
+    /// It points somewhere.
+    Live {
+        /// Where.
+        target: String,
+        /// The status it answers with.
+        status: u16,
+    },
+    /// It answers 410 with this reason, and is never given out again.
+    Retired {
+        /// Why.
+        reason: String,
+    },
+    /// It is set up in the registry in a way this console shows and does not change: a document
+    /// served from here, a mirror, or rules.
+    Managed {
+        /// How, in a word: `hosted`, `mirror`, `rules`, `table`.
+        how: String,
+    },
+}
+
+/// One change, as recorded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Change {
+    /// Its number in this domain, from 1.
+    pub id: u64,
+    /// When, RFC 3339.
+    pub at: String,
+    /// Who made it. Never who followed a name.
+    pub by: String,
+    /// The name.
+    pub name: String,
+    /// The change this one undoes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undoes: Option<u64>,
+    /// The last change of the request that made this one, when it made several.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub through: Option<u64>,
+    /// What the name answered before; absent when it did not exist.
+    pub before: Option<Answer>,
+    /// What it answers now.
+    pub after: Answer,
+}
+
+/// A domain's record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Domain {
+    /// The host names are served at.
+    pub name: String,
+    /// Where it is in its life.
+    pub state: State,
+    /// Since when; empty for a domain set up before the console.
+    #[serde(default)]
+    pub since: String,
+    /// Who put it in this state.
+    #[serde(default)]
+    pub by: String,
+}
+
+/// Where a domain is in its life.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum State {
+    /// Added, and not served yet.
+    Waiting,
+    /// Served.
+    Live,
+    /// Kept, and not served.
+    Suspended,
+}
+
+impl State {
+    /// The word for it.
+    pub fn word(self) -> &'static str {
+        match self {
+            State::Waiting => "Waiting for setup",
+            State::Live => "Live",
+            State::Suspended => "Suspended",
+        }
+    }
+
+    /// The state a word names, in any case.
+    pub fn parse(word: &str) -> Option<State> {
+        [State::Waiting, State::Live, State::Suspended]
+            .into_iter()
+            .find(|s| s.word().eq_ignore_ascii_case(word.trim()))
+    }
+}
+
+/// A name as it stands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Row {
+    /// The name: `id/brian`.
+    pub name: String,
+    /// What it answers.
+    pub answer: Answer,
+    /// Its version, which a later write may state: the number of the last change to it, `0` when
+    /// there is none, and a digest after that when the file says something else than the history.
+    pub version: String,
+    /// When it last changed here; empty when it never did, or was edited by hand since.
+    pub at: String,
+}
+
+/// The version of a name that does not exist.
+pub const NEW: &str = "new";
+
+/// A change someone asks for: point a name, retire it, or undo a change.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Proposal {
+    /// The name. Not with `undo`.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Where it should point.
+    #[serde(default)]
+    pub target: Option<String>,
+    /// The status it should answer with; the one it has, or 303 for a new name.
+    #[serde(default)]
+    pub status: Option<u16>,
+    /// Why it is retired. A name with a reason and no target is retired.
+    #[serde(default)]
+    pub reason: Option<String>,
+    /// The change to undo.
+    #[serde(default)]
+    pub undo: Option<u64>,
+    /// The version the caller read; a name that has changed since is refused.
+    #[serde(default)]
+    pub version: Option<String>,
+}
+
+/// A checked change: what would happen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Plan {
+    /// The name.
+    pub name: String,
+    /// What it answers now.
+    pub before: Option<Answer>,
+    /// What it would answer.
+    pub after: Answer,
+    /// Its version now, for the write to state.
+    pub version: String,
+    /// The change this undoes.
+    pub undoes: Option<u64>,
+    /// What the person should know before saying yes.
+    pub warnings: Vec<String>,
+}
+
+/// Why a change is refused: which part of it, and a sentence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Problem {
+    /// The part: `name`, `target`, `status`, `reason`, `undo` or `version`.
+    pub part: &'static str,
+    /// What is wrong and what to do.
+    pub sentence: String,
+    /// What sort of refusal it is.
+    pub kind: Kind,
+}
+
+/// Why something is refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// The request is wrong (400).
+    Wrong,
+    /// The state refuses it (409).
+    Conflict,
+    /// What it is about is not there (404).
+    Missing,
+}
+
+impl Problem {
+    /// The request is wrong in `part`.
+    pub fn wrong(part: &'static str, sentence: impl Into<String>) -> Problem {
+        Problem {
+            part,
+            sentence: sentence.into(),
+            kind: Kind::Wrong,
+        }
+    }
+    fn conflict(part: &'static str, sentence: impl Into<String>) -> Problem {
+        Problem {
+            kind: Kind::Conflict,
+            ..Problem::wrong(part, sentence)
+        }
+    }
+}
+
+impl From<Problem> for Error {
+    fn from(p: Problem) -> Error {
+        match p.kind {
+            Kind::Conflict => Error::Conflict(p.sentence),
+            Kind::Missing => Error::NotFound(p.sentence),
+            Kind::Wrong => Error::InvalidArgument {
+                name: p.part.into(),
+                detail: p.sentence,
+            },
+        }
+    }
+}
+
+/// A failure on disk: the whole path to the log, and to the caller only which file it is.
+fn io(what: &Path, e: impl std::fmt::Display) -> Error {
+    eprintln!("ikigai-name-console: {}: {e}", what.display());
+    let part = |p: Option<&std::ffi::OsStr>| {
+        p.map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    };
+    Error::Endpoint(format!(
+        "the file {} of {} could not be read or written: {e}",
+        part(what.file_name()),
+        part(what.parent().and_then(Path::file_name)),
+    ))
+}
+
+/// Characters that change how the text around them reads and show nothing themselves.
+fn invisible(c: char) -> bool {
+    matches!(c, '\u{ad}' | '\u{61c}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{2069}' | '\u{feff}')
+}
+
+/// The host a person typed, as names are served at it: lower case, no scheme, no path.
+pub fn host(raw: &str) -> Result<String, Problem> {
+    let raw = raw.trim();
+    let bare = ["https://", "http://"]
+        .iter()
+        .find_map(|s| raw.strip_prefix(s))
+        .unwrap_or(raw)
+        .trim_end_matches('/');
+    if !bare.is_ascii() {
+        return Err(Problem::wrong(
+            "domain",
+            "write the domain in its xn-- form, which your DNS service shows",
+        ));
+    }
+    let ok = ikigai_name::tenant::normalize_host(bare).filter(|h| {
+        // Two labels or more, and not an address: 127.0.0.1 is no domain.
+        h.rsplit_once('.')
+            .is_some_and(|(_, last)| !last.bytes().all(|b| b.is_ascii_digit()))
+    });
+    ok.ok_or_else(|| {
+        Problem::wrong(
+            "domain",
+            "give a domain name you control, such as id.example.org",
+        )
+    })
+}
+
+/// The name a person typed or pasted, as the registry holds it: `id/brian`.
+pub fn name(raw: &str, host: &str) -> Result<String, Problem> {
+    let raw = raw.trim();
+    let bare = ["https://", "http://"]
+        .iter()
+        .find_map(|scheme| raw.strip_prefix(scheme)?.strip_prefix(host))
+        .unwrap_or(raw)
+        .trim_matches('/');
+    if bare.is_empty() {
+        return Err(Problem::wrong("name", "give the name, such as id/brian"));
+    }
+    if bare.contains("://") {
+        return Err(Problem::wrong(
+            "name",
+            format!("that address is not on {host}"),
+        ));
+    }
+    if bare.chars().count() > MAX_NAME {
+        return Err(Problem::wrong(
+            "name",
+            format!("a name is at most {MAX_NAME} characters"),
+        ));
+    }
+    let parts: Vec<&str> = bare.split('/').collect();
+    if parts.len() < 2 {
+        return Err(Problem::wrong(
+            "name",
+            format!("a name has two parts, such as id/brian, and {bare} has one"),
+        ));
+    }
+    if parts.len() > MAX_SEGMENTS {
+        return Err(Problem::wrong(
+            "name",
+            format!("a name has two parts, such as id/brian, and {bare} has more"),
+        ));
+    }
+    let fine = |part: &&str| {
+        !part.is_empty()
+            && !part.bytes().all(|b| b == b'.')
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-._~".contains(&b))
+    };
+    if !parts.iter().all(fine) || bare.starts_with('-') {
+        return Err(Problem::wrong(
+            "name",
+            "a name's parts are letters, digits and - . _ ~, with one / between them",
+        ));
+    }
+    Ok(bare.to_string())
+}
+
+/// The address a name should point at.
+fn target(raw: &str) -> Result<String, Problem> {
+    let raw = raw.trim();
+    let wrong = || {
+        Problem::wrong(
+            "target",
+            "give a web address, such as https://example.org/people/brian",
+        )
+    };
+    let rest = ["https://", "http://"]
+        .iter()
+        .find_map(|s| raw.strip_prefix(s))
+        .ok_or_else(wrong)?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.is_empty()
+        || authority.contains('@')
+        || raw
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || invisible(c))
+        || ikigai_fn::html::safe_href(raw).is_none()
+        // What the resolver itself asks of an address before it answers with it.
+        || Redirect::new(ikigai_core::RedirectStatus::SeeOther, raw).is_err()
+    {
+        return Err(wrong());
+    }
+    if raw.len() > MAX_TARGET {
+        return Err(Problem::wrong(
+            "target",
+            format!("an address is at most {MAX_TARGET} characters"),
+        ));
+    }
+    Ok(raw.to_string())
+}
+
+fn status(code: u16) -> Result<u16, Problem> {
+    RedirectStatus::new(code)
+        .map(|s| s.code())
+        .ok_or_else(|| Problem::wrong("status", "the status is one of 301, 302, 303, 307 and 308"))
+}
+
+/// A short name for exactly what an entry says.
+fn digest(entry: &Value) -> String {
+    digest_of(&serde_json::to_vec(entry).unwrap_or_default())
+}
+
+fn answer_of(entry: &Value) -> Answer {
+    let text = |key: &str| entry.get(key).and_then(Value::as_str).unwrap_or_default();
+    match text("strategy") {
+        "retired" => Answer::Retired {
+            reason: text("reason").to_string(),
+        },
+        "redirect" => {
+            let ruled = entry
+                .get("rules")
+                .and_then(Value::as_array)
+                .is_some_and(|r| !r.is_empty());
+            // A table gives each name under this one an answer of its own, retired ones too, so
+            // to write over it here would bring those back (ledger #5412).
+            if entry.get("table").is_some() || entry.get("names").is_some() {
+                return Answer::Managed {
+                    how: "table".into(),
+                };
+            }
+            if ruled || entry.get("head").is_some() || entry.get("recovery").is_some() {
+                return Answer::Managed {
+                    how: "rules".into(),
+                };
+            }
+            Answer::Live {
+                target: text("target").to_string(),
+                status: entry
+                    .get("status")
+                    .and_then(Value::as_u64)
+                    .and_then(|s| u16::try_from(s).ok())
+                    .unwrap_or_else(|| RedirectStatus::default().code()),
+            }
+        }
+        other => Answer::Managed {
+            how: other.to_string(),
+        },
+    }
+}
+
+/// A domain's history as it stands on disk.
+#[derive(Debug, Default)]
+struct Past {
+    /// Every change of a request that was recorded whole, oldest first.
+    changes: Vec<Change>,
+    /// Where in `changes` each name's last change is.
+    latest: HashMap<String, usize>,
+    /// The bytes that hold them; what follows never happened.
+    good: u64,
+    /// The bytes before the last request.
+    before: u64,
+}
+
+impl Past {
+    fn read(bytes: &[u8]) -> Result<Past, String> {
+        let mut past = Past::default();
+        let (mut at, mut kept, mut line) = (0, 0, 0);
+        for text in bytes.split_inclusive(|b| *b == b'\n') {
+            line += 1;
+            at += text.len() as u64;
+            if !text.ends_with(b"\n") {
+                break; // cut short
+            }
+            let change: Change =
+                serde_json::from_slice(text).map_err(|e| format!("line {line}: {e}"))?;
+            let last = change.through.unwrap_or(change.id) == change.id;
+            past.changes.push(change);
+            if last {
+                past.before = past.good;
+                (past.good, kept) = (at, past.changes.len());
+            }
+        }
+        past.changes.truncate(kept);
+        for (n, change) in past.changes.iter().enumerate() {
+            past.latest.insert(change.name.clone(), n);
+        }
+        Ok(past)
+    }
+
+    fn last_id(&self) -> u64 {
+        self.changes.last().map_or(0, |c| c.id)
+    }
+}
+
+/// A registry's bytes, what they say, and what the resolver makes of them. Checking one compares
+/// every name with every other, so it is done once for each content and not for each question.
+#[derive(Debug, Clone)]
+struct Checked {
+    bytes: Arc<Vec<u8>>,
+    value: Arc<Value>,
+    registry: Arc<Registry>,
+}
+
+/// One domain's registry and history, read once for one request.
+#[derive(Debug, Clone)]
+struct Book {
+    host: String,
+    // As read, to see an edit made meanwhile.
+    read: Checked,
+    registry: Arc<Value>,
+    past: Arc<Past>,
+    // What this request has changed so far.
+    made: Vec<Change>,
+}
+
+impl Book {
+    fn entries(&self) -> &[Value] {
+        self.registry
+            .get("namespaces")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
+
+    fn entry(&self, name: &str) -> Option<&Value> {
+        self.entries()
+            .iter()
+            .find(|e| e.get("prefix").and_then(Value::as_str) == Some(name))
+    }
+
+    /// The last change to a name.
+    fn last(&self, name: &str) -> Option<&Change> {
+        self.made
+            .iter()
+            .rev()
+            .find(|c| c.name == name)
+            .or_else(|| Some(&self.past.changes[*self.past.latest.get(name)?]))
+    }
+
+    fn change(&self, id: u64) -> Option<&Change> {
+        self.past
+            .changes
+            .iter()
+            .chain(&self.made)
+            .find(|c| c.id == id)
+    }
+
+    fn row_of(&self, name: &str, entry: &Value) -> Row {
+        let answer = answer_of(entry);
+        let change = self.last(name);
+        let (version, at) = match change {
+            Some(c) if c.after == answer => (c.id.to_string(), c.at.clone()),
+            _ => {
+                let id = change.map_or(0, |c| c.id);
+                (format!("{id}.{}", digest(entry)), String::new())
+            }
+        };
+        Row {
+            name: name.to_string(),
+            answer,
+            version,
+            at,
+        }
+    }
+
+    fn rows(&self) -> Vec<Row> {
+        let mut rows: Vec<Row> = self
+            .entries()
+            .iter()
+            .filter_map(|e| Some(self.row_of(e.get("prefix")?.as_str()?, e)))
+            .collect();
+        rows.sort_by(|a, b| a.name.cmp(&b.name));
+        rows
+    }
+
+    fn row(&self, name: &str) -> Option<Row> {
+        Some(self.row_of(name, self.entry(name)?))
+    }
+
+    fn plan(&self, p: &Proposal) -> Result<Plan, Problem> {
+        let (name, wanted, undoes) = match p.undo {
+            Some(id) => {
+                if p.name.is_some()
+                    || p.target.is_some()
+                    || p.reason.is_some()
+                    || p.status.is_some()
+                {
+                    return Err(Problem::wrong(
+                        "undo",
+                        "undo a change, or describe a new one, not both",
+                    ));
+                }
+                let change = self
+                    .change(id)
+                    .ok_or_else(|| Problem::wrong("undo", format!("there is no change {id}")))?;
+                let now = self.row(&change.name);
+                let last = self.last(&change.name);
+                let stands = |c: &Change| now.as_ref().map(|r| &r.answer) == Some(&c.after);
+                // Asked for twice: it is already undone, and nothing has changed since.
+                if let Some(done) = last.filter(|c| c.undoes == Some(id) && stands(c)) {
+                    return Ok(Plan {
+                        name: done.name.clone(),
+                        before: Some(done.after.clone()),
+                        after: done.after.clone(),
+                        version: done.id.to_string(),
+                        undoes: Some(id),
+                        warnings: Vec::new(),
+                    });
+                }
+                // The registry may also have been edited by hand since, which no change records.
+                if last.map(|c| c.id) != Some(id) || !stands(change) {
+                    return Err(Problem::conflict(
+                        "undo",
+                        format!(
+                            "{} has changed since change {id}, so undoing it would lose the later \
+                             change",
+                            change.name
+                        ),
+                    ));
+                }
+                let back = change.before.clone().unwrap_or_else(|| Answer::Retired {
+                    reason: format!("change {id}, which added it, was undone"),
+                });
+                (change.name.clone(), back, Some(id))
+            }
+            None => {
+                let given = p.name.as_deref().unwrap_or_default();
+                let name = match (name(given, &self.host), self.entry(given.trim())) {
+                    (Ok(name), _) => name,
+                    // In the registry, and not a name this console could have made.
+                    (Err(_), Some(_)) => {
+                        return Err(Problem::conflict(
+                            "name",
+                            format!(
+                                "{} is set up in the registry file, and this console does not \
+                                 change it",
+                                given.trim()
+                            ),
+                        ))
+                    }
+                    (Err(p), None) => return Err(p),
+                };
+                let now = match self.row(&name) {
+                    Some(row) => Some(row.answer),
+                    // Its entry was deleted by hand. The name was still given out once.
+                    None => self
+                        .last(&name)
+                        .map(|c| c.after.clone())
+                        .filter(|a| matches!(a, Answer::Retired { .. })),
+                };
+                if let Some(Answer::Managed { how }) = &now {
+                    return Err(Problem::conflict(
+                        "name",
+                        format!(
+                            "{name} is set up in the registry file ({how}), and this console does \
+                             not change it"
+                        ),
+                    ));
+                }
+                let filled = |s: &Option<String>| {
+                    s.as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                };
+                let wanted = match (filled(&p.target), filled(&p.reason)) {
+                    (Some(_), Some(_)) => {
+                        return Err(Problem::wrong(
+                            "reason",
+                            "a reason retires a name, and an address points it: give one",
+                        ))
+                    }
+                    (Some(to), None) => {
+                        if let Some(Answer::Retired { .. }) = &now {
+                            return Err(Problem::conflict(
+                                "name",
+                                format!(
+                                    "{name} is retired, and a retired name is not used again. If \
+                                     retiring it was a mistake, undo that change"
+                                ),
+                            ));
+                        }
+                        let had = match &now {
+                            Some(Answer::Live { status, .. }) => *status,
+                            _ => DEFAULT_STATUS,
+                        };
+                        Answer::Live {
+                            target: target(&to)?,
+                            status: status(p.status.unwrap_or(had))?,
+                        }
+                    }
+                    (None, Some(reason)) => match &now {
+                        None => {
+                            return Err(Problem {
+                                kind: Kind::Missing,
+                                ..Problem::wrong("name", format!("there is no name {name}"))
+                            })
+                        }
+                        // Repeating a retirement keeps the first reason: a DELETE sent twice.
+                        Some(Answer::Retired { reason }) => Answer::Retired {
+                            reason: reason.clone(),
+                        },
+                        _ => {
+                            if reason.chars().count() > MAX_REASON {
+                                return Err(Problem::wrong(
+                                    "reason",
+                                    format!("a reason is at most {MAX_REASON} characters"),
+                                ));
+                            }
+                            if reason.chars().any(|c| c.is_control() || invisible(c)) {
+                                return Err(Problem::wrong(
+                                    "reason",
+                                    "a reason is one line of plain text",
+                                ));
+                            }
+                            Answer::Retired { reason }
+                        }
+                    },
+                    (None, None) => {
+                        return Err(Problem::wrong("target", "say where the name should point"))
+                    }
+                };
+                (name, wanted, None)
+            }
+        };
+        let now = self.row(&name);
+        let version = now.as_ref().map_or(NEW.to_string(), |r| r.version.clone());
+        if let Some(read) = p
+            .version
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            // Asking for what is already so is harmless, whoever did it.
+            if read != version && now.as_ref().map(|r| &r.answer) != Some(&wanted) {
+                return Err(Problem::conflict(
+                    "version",
+                    format!("{name} has changed since you opened it. Look again"),
+                ));
+            }
+        }
+        if let Some(other) = self.entries().iter().find_map(|e| {
+            let prefix = e.get("prefix")?.as_str()?;
+            (prefix != name && overlaps(prefix, &name)).then_some(prefix)
+        }) {
+            let sentence = if name.len() > other.len() {
+                format!("{other} already answers for every name below it, {name} included")
+            } else {
+                format!("{name} would also answer for {other}, which is a name already")
+            };
+            return Err(Problem::conflict("name", sentence));
+        }
+        let warnings = self.warnings(&name, &wanted)?;
+        Ok(Plan {
+            before: now.map(|r| r.answer),
+            after: wanted,
+            name,
+            version,
+            undoes,
+            warnings,
+        })
+    }
+
+    fn warnings(&self, name: &str, wanted: &Answer) -> Result<Vec<String>, Problem> {
+        let mut said = Vec::new();
+        match wanted {
+            Answer::Live { target, status } => {
+                let own = ikigai_name::tenant::iri_host(target).as_deref() == Some(&self.host);
+                if own {
+                    let path = target.split_once("://").map_or("", |(_, r)| r);
+                    let path = path.split_once('/').map_or("", |(_, p)| p);
+                    let path = path.split(['?', '#']).next().unwrap_or_default();
+                    let path = ikigai_fn::html::percent_decode(path, false)
+                        .unwrap_or_else(|_| path.to_string());
+                    if path.trim_matches('/') == name {
+                        return Err(Problem::wrong("target", "that is the name's own address"));
+                    }
+                    said.push(format!(
+                        "It points at another name on {}. That works, but make sure the two do \
+                         not point at each other.",
+                        self.host
+                    ));
+                }
+                if target.starts_with("http://") {
+                    said.push(
+                        "The address starts with http://, so the last step is not encrypted."
+                            .into(),
+                    );
+                }
+                if matches!(status, 301 | 308) {
+                    said.push(
+                        "This kind of answer tells browsers to remember the address, so people \
+                         who followed the name may not see a later change."
+                            .into(),
+                    );
+                }
+            }
+            Answer::Retired { .. } => said.push(
+                "People who follow the name are told that it is gone, and your reason. The name is \
+                 kept, and never used for anything else."
+                    .into(),
+            ),
+            Answer::Managed { .. } => {}
+        }
+        Ok(said)
+    }
+
+    /// Put `plan` in the registry held here.
+    fn apply(&mut self, plan: &Plan) {
+        // What else the entry says (`public`, or a field this console does not know) is kept.
+        let mut entry = self
+            .entry(&plan.name)
+            .cloned()
+            .unwrap_or_else(|| json!({"prefix": plan.name, "owner": admin_scope(&plan.name)}));
+        if let Some(entry) = entry.as_object_mut() {
+            for old in ["target", "status", "reason", "rules"] {
+                entry.remove(old);
+            }
+        }
+        match &plan.after {
+            Answer::Live { target, status } => {
+                entry["strategy"] = "redirect".into();
+                entry["target"] = target.clone().into();
+                entry["status"] = (*status).into();
+            }
+            Answer::Retired { reason } => {
+                entry["strategy"] = "retired".into();
+                entry["reason"] = reason.clone().into();
+            }
+            // `plan` refuses to change one, so there is nothing to write.
+            Answer::Managed { .. } => return,
+        }
+        let registry = Arc::make_mut(&mut self.registry);
+        if !registry.is_object() {
+            *registry = json!({});
+        }
+        if !registry["namespaces"].is_array() {
+            registry["namespaces"] = json!([]);
+        }
+        let list = registry["namespaces"].as_array_mut().expect("just set");
+        match list
+            .iter_mut()
+            .find(|e| e.get("prefix").and_then(Value::as_str) == Some(plan.name.as_str()))
+        {
+            Some(slot) => *slot = entry,
+            None => list.push(entry),
+        }
+    }
+}
+
+/// What the resolver does with a name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Resolved {
+    /// It answers, because of the registry entry `by`.
+    Answers {
+        /// The entry.
+        by: String,
+        /// The answer.
+        answer: Answer,
+    },
+    /// The entry is private, so the public is told there is nothing.
+    Private {
+        /// The entry.
+        by: String,
+    },
+    /// The entry is set up in a way the console does not follow: ask the server.
+    Elsewhere {
+        /// The entry.
+        by: String,
+    },
+    /// The entry's address is one the server cannot answer with.
+    Broken {
+        /// The entry.
+        by: String,
+    },
+    /// Nothing: a 404.
+    Nothing,
+}
+
+/// A history file's length and time, and what it said then.
+type LastRead = (u64, SystemTime, Arc<Past>);
+
+/// The console's folder, held by one writer.
+#[derive(Debug)]
+pub struct Store {
+    root: PathBuf,
+    // Every write, one at a time: read, check, record, rename.
+    writing: Mutex<()>,
+    // Each history as last read, with the file's length and time then. Only this process writes
+    // one, and a history is long: reading it again for every part of a page is what costs.
+    past: Mutex<HashMap<String, LastRead>>,
+    // Each registry as last checked, used again only while the file holds the same bytes.
+    checked: Mutex<HashMap<String, Checked>>,
+    // The lock file, held while this store lives.
+    _held: File,
+}
+
+const PENDING: &str = "registry.next.";
+
+impl Store {
+    /// Open `root`, creating it when it is not there, and finish a write a crash interrupted.
+    /// Refused when another console holds it.
+    pub fn open(root: impl Into<PathBuf>) -> Result<Store, Error> {
+        let root = root.into();
+        for part in ["domain", "console"] {
+            let dir = root.join(part);
+            fs::create_dir_all(&dir).map_err(|e| io(&dir, e))?;
+        }
+        let lock = root.join("console").join("lock");
+        let held = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&lock)
+            .map_err(|e| io(&lock, e))?;
+        flock(&held, FlockOperation::NonBlockingLockExclusive).map_err(|_| {
+            Error::Conflict(format!(
+                "another console is already running on {}",
+                root.display()
+            ))
+        })?;
+        let store = Store {
+            root,
+            writing: Mutex::new(()),
+            past: Mutex::default(),
+            checked: Mutex::default(),
+            _held: held,
+        };
+        for host in store.hosts()? {
+            // One domain that cannot be read stops that domain: `io` has said why.
+            let _ = store.recover(&host);
+        }
+        Ok(store)
+    }
+
+    fn registry_path(&self, host: &str) -> PathBuf {
+        self.root.join("domain").join(host).join("registry.json")
+    }
+    fn state_path(&self, host: &str, file: &str) -> PathBuf {
+        self.root.join("console").join(host).join(file)
+    }
+
+    /// Every domain, sorted. A folder with a registry and no record is one set up by hand.
+    pub fn hosts(&self) -> Result<Vec<String>, Error> {
+        let dir = self.root.join("domain");
+        let mut hosts = Vec::new();
+        for entry in fs::read_dir(&dir).map_err(|e| io(&dir, e))? {
+            let entry = entry.map_err(|e| io(&dir, e))?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if host(&name).as_deref() == Ok(&name) && self.registry_path(&name).is_file() {
+                hosts.push(name);
+            }
+        }
+        hosts.sort();
+        Ok(hosts)
+    }
+
+    /// The registry file itself, wherever a link leads.
+    fn registry_file(&self, host: &str) -> Result<PathBuf, Error> {
+        let path = self.registry_path(host);
+        fs::canonicalize(&path).map_err(|e| io(&path, e))
+    }
+
+    /// When a domain's registry was last written, for noticing an edit made by hand.
+    pub fn stamp(&self, host: &str) -> Option<SystemTime> {
+        fs::metadata(self.registry_path(host)).ok()?.modified().ok()
+    }
+
+    fn recover(&self, host: &str) -> Result<(), Error> {
+        let past = self.past(host)?;
+        self.cut(host, past.good)?;
+        let registry = self.registry_file(host)?;
+        let now = digest_of(&fs::read(&registry).map_err(|e| io(&registry, e))?);
+        let dir = registry.parent().unwrap_or(Path::new("."));
+        for entry in fs::read_dir(dir).map_err(|e| io(dir, e))? {
+            let entry = entry.map_err(|e| io(dir, e))?;
+            let file = entry.file_name().to_string_lossy().into_owned();
+            let Some((id, over)) = file.strip_prefix(PENDING).and_then(|f| f.split_once('.'))
+            else {
+                continue;
+            };
+            if past.last_id() > 0 && id.parse() == Ok(past.last_id()) {
+                if over == now {
+                    fs::rename(entry.path(), &registry).map_err(|e| io(&entry.path(), e))?;
+                    sync_dir(dir)?;
+                    continue;
+                }
+                // The registry was edited by hand after the crash, and the edit stands. Nobody
+                // was told that the interrupted request was saved, so it never happened.
+                self.cut(host, past.before)?;
+            }
+            fs::remove_file(entry.path()).map_err(|e| io(&entry.path(), e))?;
+        }
+        Ok(())
+    }
+
+    /// End a history at `length` bytes.
+    fn cut(&self, host: &str, length: u64) -> Result<(), Error> {
+        let path = self.state_path(host, "change.jsonl");
+        match fs::metadata(&path) {
+            Ok(found) if found.len() > length => {}
+            _ => return Ok(()),
+        }
+        let file = OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .map_err(|e| io(&path, e))?;
+        file.set_len(length)
+            .and_then(|()| file.sync_all())
+            .map_err(|e| io(&path, e))
+    }
+
+    fn past(&self, host: &str) -> Result<Arc<Past>, Error> {
+        let path = self.state_path(host, "change.jsonl");
+        let found = match fs::metadata(&path) {
+            Ok(found) => found,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Arc::default()),
+            Err(e) => return Err(io(&path, e)),
+        };
+        let key = (found.len(), found.modified().map_err(|e| io(&path, e))?);
+        let mut kept = self.past.lock().map_err(|_| poisoned())?;
+        if let Some((length, at, past)) = kept.get(host) {
+            if (*length, *at) == key {
+                return Ok(past.clone());
+            }
+        }
+        let bytes = fs::read(&path).map_err(|e| io(&path, e))?;
+        let past = Arc::new(Past::read(&bytes).map_err(|e| io(&path, e))?);
+        // Written to since it was measured: read it again next time.
+        if bytes.len() as u64 == key.0 {
+            kept.insert(host.to_string(), (key.0, key.1, past.clone()));
+        }
+        Ok(past)
+    }
+
+    /// A domain's history, oldest first.
+    pub fn changes(&self, host: &str) -> Result<Vec<Change>, Error> {
+        Ok(self.past(host)?.changes.clone())
+    }
+
+    /// One change.
+    pub fn change(&self, host: &str, id: u64) -> Result<Option<Change>, Error> {
+        let past = self.past(host)?;
+        Ok(past.changes.iter().find(|c| c.id == id).cloned())
+    }
+
+    /// The `limit` newest changes before number `before`, newest first, of `name` when one is
+    /// given, and whether older ones are left.
+    pub fn newest(
+        &self,
+        host: &str,
+        name: Option<&str>,
+        before: Option<u64>,
+        limit: usize,
+    ) -> Result<(Vec<Change>, bool), Error> {
+        let past = self.past(host)?;
+        let mut found = past
+            .changes
+            .iter()
+            .rev()
+            .filter(|c| before.is_none_or(|b| c.id < b) && name.is_none_or(|n| c.name == n));
+        let list = found.by_ref().take(limit).cloned().collect();
+        Ok((list, found.next().is_some()))
+    }
+
+    fn keep(&self, host: &str, checked: Checked) -> Result<(), Error> {
+        let mut all = self.checked.lock().map_err(|_| poisoned())?;
+        all.insert(host.to_string(), checked);
+        Ok(())
+    }
+
+    fn book(&self, host: &str) -> Result<Book, Error> {
+        let path = self.registry_path(host);
+        let bytes = fs::read(&path).map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => Error::NotFound(format!("no domain {host}")),
+            _ => io(&path, e),
+        })?;
+        let kept = self
+            .checked
+            .lock()
+            .map_err(|_| poisoned())?
+            .get(host)
+            .cloned();
+        let read = match kept.filter(|k| *k.bytes == bytes) {
+            Some(kept) => kept,
+            None => {
+                let checked = Checked {
+                    registry: Arc::new(Registry::from_json(&bytes).map_err(|e| io(&path, e))?),
+                    value: Arc::new(serde_json::from_slice(&bytes).map_err(|e| io(&path, e))?),
+                    bytes: Arc::new(bytes),
+                };
+                self.keep(host, checked.clone())?;
+                checked
+            }
+        };
+        Ok(Book {
+            host: host.to_string(),
+            registry: read.value.clone(),
+            read,
+            past: self.past(host)?,
+            made: Vec::new(),
+        })
+    }
+
+    /// A domain's record.
+    pub fn domain(&self, host: &str) -> Result<Domain, Error> {
+        if !self.registry_path(host).is_file() {
+            return Err(Error::NotFound(format!("no domain {host}")));
+        }
+        let path = self.state_path(host, "domain.json");
+        match fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| io(&path, e)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Domain {
+                name: host.to_string(),
+                state: State::Live,
+                since: String::new(),
+                by: String::new(),
+            }),
+            Err(e) => Err(io(&path, e)),
+        }
+    }
+
+    /// Add a domain, waiting and with no names, or put an existing one in `state`. Repeating it
+    /// changes nothing.
+    pub fn put_domain(
+        &self,
+        host: &str,
+        state: Option<State>,
+        at: &str,
+        by: &str,
+    ) -> Result<Domain, Error> {
+        let _one = self.writing.lock().map_err(|_| poisoned())?;
+        let known = self.registry_path(host).is_file();
+        let was = if known {
+            Some(self.domain(host)?)
+        } else {
+            None
+        };
+        let wanted = state.unwrap_or(was.as_ref().map_or(State::Waiting, |d| d.state));
+        if let Some(was) = was.filter(|d| d.state == wanted) {
+            return Ok(was);
+        }
+        let domain = Domain {
+            name: host.to_string(),
+            state: wanted,
+            since: at.to_string(),
+            by: by.to_string(),
+        };
+        let record =
+            serde_json::to_vec_pretty(&domain).map_err(|e| Error::Endpoint(e.to_string()))?;
+        // The record first: a folder with a registry and no record reads as set up by hand.
+        replace(&self.state_path(host, "domain.json"), &record)?;
+        if !known {
+            replace(&self.registry_path(host), b"{\n  \"namespaces\": []\n}\n")?;
+        }
+        Ok(domain)
+    }
+
+    /// Every name of a domain, sorted.
+    pub fn rows(&self, host: &str) -> Result<Vec<Row>, Error> {
+        Ok(self.book(host)?.rows())
+    }
+
+    /// One name.
+    pub fn row(&self, host: &str, name: &str) -> Result<Row, Error> {
+        self.book(host)?
+            .row(name)
+            .ok_or_else(|| Error::NotFound(format!("no name {name} on {host}")))
+    }
+
+    /// The registry, exactly as the resolver reads it.
+    pub fn registry(&self, host: &str) -> Result<Value, Error> {
+        Ok((*self.book(host)?.registry).clone())
+    }
+
+    /// What the resolver answers for `path`, by the rules its server answers with.
+    pub fn resolve(&self, host: &str, path: &str) -> Result<Resolved, Error> {
+        let book = self.book(host)?;
+        let registry = &book.read.registry;
+        // The server routes this many parts and no more, whatever the registry holds.
+        let routed = path.split('/').count() <= MAX_SEGMENTS;
+        let Some(found) = registry.lookup(path).filter(|_| routed) else {
+            return Ok(Resolved::Nothing);
+        };
+        let by = found.prefix.clone();
+        if !found.public {
+            return Ok(Resolved::Private { by });
+        }
+        let entry = book.entry(&by).map(answer_of);
+        // Its table decides, before its address does, and this console does not read tables.
+        if matches!(&entry, Some(Answer::Managed { how }) if how == "table") {
+            return Ok(Resolved::Elsewhere { by });
+        }
+        let answer = match found.redirection(path) {
+            Some(to) => {
+                let status = to.status.code();
+                match Redirect::new(ikigai_core::RedirectStatus::SeeOther, to.target.as_str()) {
+                    Ok(_) => Answer::Live {
+                        target: to.target,
+                        status,
+                    },
+                    Err(_) => return Ok(Resolved::Broken { by }),
+                }
+            }
+            None => match entry {
+                Some(Answer::Retired { reason }) => Answer::Retired { reason },
+                // A document, a mirror or another resolver: only the server knows whether it
+                // has this name.
+                _ => return Ok(Resolved::Elsewhere { by }),
+            },
+        };
+        Ok(Resolved::Answers { by, answer })
+    }
+
+    /// What `proposal` would do. Writes nothing.
+    pub fn trial(&self, host: &str, proposal: &Proposal) -> Result<Result<Plan, Problem>, Error> {
+        Ok(self.book(host)?.plan(proposal))
+    }
+
+    /// Make every change of `proposals`, or none of them. One that changes nothing is not
+    /// recorded, so repeating a request is harmless.
+    pub fn commit(
+        &self,
+        host: &str,
+        proposals: &[Proposal],
+        at: &str,
+        by: &str,
+    ) -> Result<Vec<Change>, Error> {
+        if proposals.len() > MAX_BATCH {
+            return Err(Problem::wrong(
+                "content",
+                format!("one request makes at most {MAX_BATCH} changes"),
+            )
+            .into());
+        }
+        let _one = self.writing.lock().map_err(|_| poisoned())?;
+        let mut book = self.book(host)?;
+        for (n, proposal) in proposals.iter().enumerate() {
+            let plan = book.plan(proposal).map_err(|mut p| {
+                if proposals.len() > 1 {
+                    p.sentence = format!("change {} of {}: {}", n + 1, proposals.len(), p.sentence);
+                }
+                Error::from(p)
+            })?;
+            if plan.before.as_ref() == Some(&plan.after) {
+                continue;
+            }
+            book.apply(&plan);
+            let id = book.made.last().map_or(book.past.last_id(), |c| c.id) + 1;
+            book.made.push(Change {
+                id,
+                at: at.to_string(),
+                by: by.to_string(),
+                name: plan.name,
+                undoes: plan.undoes,
+                through: None,
+                before: plan.before,
+                after: plan.after,
+            });
+        }
+        let mut made = std::mem::take(&mut book.made);
+        let Some(last) = made.last().map(|c| c.id) else {
+            return Ok(made);
+        };
+        if made.len() > 1 {
+            for change in &mut made {
+                change.through = Some(last);
+            }
+        }
+        let mut bytes = serde_json::to_vec_pretty(&*book.registry)
+            .map_err(|e| Error::Endpoint(e.to_string()))?;
+        bytes.push(b'\n');
+        // The resolver refuses a whole registry for one bad entry, so it is checked as a whole.
+        let registry = Registry::from_json(&bytes)
+            .map_err(|e| Error::Conflict(format!("the registry would be refused: {e}")))?;
+        let path = self.registry_file(host)?;
+        let next = path.with_file_name(format!("{PENDING}{last}.{}", digest_of(&book.read.bytes)));
+        let saved = self.save(host, &book, &made, &bytes, &path, &next);
+        if saved.is_err() {
+            // Back to where it was. If even that fails, the next start decides by the same rules.
+            let _ = fs::remove_file(&next);
+            let _ = self.cut(host, book.past.good);
+        }
+        saved?;
+        // It has happened: at worst the next read checks the registry again.
+        let _ = self.keep(
+            host,
+            Checked {
+                bytes: Arc::new(bytes),
+                value: book.registry,
+                registry: Arc::new(registry),
+            },
+        );
+        Ok(made)
+    }
+
+    fn save(
+        &self,
+        host: &str,
+        book: &Book,
+        made: &[Change],
+        bytes: &[u8],
+        path: &Path,
+        next: &Path,
+    ) -> Result<(), Error> {
+        write_synced(next, bytes)?;
+        // A registry kept from other users of the machine stays kept from them.
+        let kept = fs::metadata(path).map_err(|e| io(path, e))?.permissions();
+        fs::set_permissions(next, kept).map_err(|e| io(next, e))?;
+        self.record(host, book.past.good, made)?;
+        if fs::read(path).map_err(|e| io(path, e))? != *book.read.bytes {
+            return Err(Error::Conflict(
+                "the registry file was edited while this was being saved, so nothing was changed. \
+                 Look again"
+                    .into(),
+            ));
+        }
+        fs::rename(next, path).map_err(|e| io(path, e))?;
+        // Renamed: from here it has happened, and a folder that cannot be synced is only slower
+        // to reach the disk.
+        let _ = sync_dir(path.parent().unwrap_or(Path::new(".")));
+        Ok(())
+    }
+
+    /// Write `made` after the `good` bytes of the history, over anything a failed write left.
+    fn record(&self, host: &str, good: u64, made: &[Change]) -> Result<(), Error> {
+        let path = self.state_path(host, "change.jsonl");
+        let new = !path.exists();
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir).map_err(|e| io(dir, e))?;
+        }
+        let mut lines = Vec::new();
+        for change in made {
+            serde_json::to_writer(&mut lines, change)
+                .map_err(|e| Error::Endpoint(e.to_string()))?;
+            lines.push(b'\n');
+        }
+        let mut file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .map_err(|e| io(&path, e))?;
+        file.set_len(good)
+            .and_then(|()| file.seek(SeekFrom::Start(good)))
+            .and_then(|_| file.write_all(&lines))
+            .and_then(|()| file.sync_all())
+            .map_err(|e| io(&path, e))?;
+        match path.parent() {
+            Some(dir) if new => sync_dir(dir),
+            _ => Ok(()),
+        }
+    }
+}
+
+fn digest_of(bytes: &[u8]) -> String {
+    let id = Representation::new(ReprType::new("application/json"), bytes).content_id();
+    let text = id.to_string();
+    text[text.len() - 12..].to_string()
+}
+
+fn sync_dir(dir: &Path) -> Result<(), Error> {
+    File::open(dir)
+        .and_then(|d| d.sync_all())
+        .map_err(|e| io(dir, e))
+}
+
+fn poisoned() -> Error {
+    Error::Endpoint("an earlier write failed part way; restart the console".into())
+}
+
+fn write_synced(path: &Path, bytes: &[u8]) -> Result<(), Error> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).map_err(|e| io(dir, e))?;
+    }
+    let mut file = File::create(path).map_err(|e| io(path, e))?;
+    file.write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(|e| io(path, e))
+}
+
+fn replace(path: &Path, bytes: &[u8]) -> Result<(), Error> {
+    let next = path.with_extension("tmp");
+    write_synced(&next, bytes)?;
+    fs::rename(&next, path).map_err(|e| io(path, e))?;
+    sync_dir(path.parent().unwrap_or(Path::new(".")))
+}

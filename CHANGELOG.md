@@ -10,6 +10,10 @@
   prefix used to be `404` and now answers as its namespace says: `/resmud/core/a/b` answers the
   document `/resmud/core/a` does. A namespace that wants `404` for names it does not hold sets
   `"names": "exact"` or `"terms"`, as before.
+- A console for the owner of a domain of names, in [`console/`](console/README.md): pages and an
+  API over the registry file the resolver serves, with a history, a trial of each change, and
+  undo. It is a separate, unpublished crate (`ikigai-name-console`), it opens only on this
+  machine until it has sign-in, and nothing in this crate changes.
 
 ## 0.10.1
 

@@ -1127,6 +1127,14 @@ authenticated transport. `--count-names` adds one write scope, held by a backgro
 task and limited to `seen/`, which no request can reach. `--git` adds another, limited to
 `git/`, held by a background task and by a `POST` whose signature verifies.
 
+## The console
+
+[`console/`](console/README.md) is a second program: pages and an API for the owner of a domain
+of names. It adds a name, points it somewhere else, retires it and undoes a change, shows what a
+change would do before it is made, and keeps the history. It writes the registry file this server
+reads, and either runs without the other. It has no sign-in yet, so it opens only on the machine
+it runs on.
+
 ## Known limitations
 
 - **The standalone server serves names of at most 16 path segments.** A longer path is
