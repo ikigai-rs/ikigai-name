@@ -244,7 +244,8 @@ https:// {
 }
 ```
 
-`--tenant` hosts keep working beside a domain set and are always served. With
+`--tenant` hosts keep working beside a domain set and are always served. A host given both
+ways is served by `--tenant`, and the server says once that the set's entry is not used. With
 `--count-names` (and `--flush-every`), the flush reads the served domains on each tick, so
 a domain added while running is counted under its own directory's `seen/`; a domain that
 stops being served is flushed once just before, and only names it resolves between that

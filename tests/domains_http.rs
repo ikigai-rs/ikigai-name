@@ -727,3 +727,120 @@ fn a_domain_set_path_that_starts_is_read() {
         }
     }
 }
+
+/// The server over `root`, its messages kept in `root`'s sibling log, read by [`says`].
+fn logged(root: &Path, args: &[&str]) -> (Server, PathBuf) {
+    let log = root.join("server.log");
+    for _ in 0..8 {
+        let addr = unique_addr();
+        let child = Command::new(env!("CARGO_BIN_EXE_ikigai-name-server"))
+            .arg("--listen")
+            .arg(addr.to_string())
+            .arg("--root")
+            .arg(root)
+            .args(args)
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(&log).expect("log"))
+            .spawn()
+            .expect("spawn ikigai-name-server");
+        let mut server = Server { child, addr };
+        let deadline = Instant::now() + Duration::from_secs(20);
+        // A port it could not bind makes it exit: try another.
+        while server.child.try_wait().expect("poll the server").is_none() {
+            if answers_http(addr) {
+                return (server, log);
+            }
+            assert!(Instant::now() < deadline, "server never listened");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+    panic!("ikigai-name-server never started: {args:?}");
+}
+
+/// How many lines of the log hold `text`.
+fn says(log: &Path, text: &str) -> usize {
+    std::fs::read_to_string(log)
+        .expect("the log")
+        .lines()
+        .filter(|line| line.contains(text))
+        .count()
+}
+
+#[test]
+fn a_restart_with_a_broken_set_serves_the_tenants_and_says_so_once() {
+    let root = one_live();
+    std::fs::write(root.join("domains.json"), "{").expect("a broken set");
+    let (server, log) = logged(&root, &["--tenant", NEW, "--domains", "domains.json"]);
+    wait_for(
+        || says(&log, "none was accepted since this server started") > 0,
+        "the refusal",
+    );
+    assert_eq!(server.get(NEW, "/resmud/core").status, 200);
+    assert_eq!(server.get(OLD, "/resmud/core").status, 421);
+    // Two more reads of the same broken set add no line.
+    std::thread::sleep(Duration::from_secs(5));
+    assert_eq!(says(&log, "none was accepted since this server started"), 1);
+    set_domains(&root, &[(OLD, "live")]);
+    wait_for(|| server.get(OLD, "/resmud/core").status == 200, "OLD");
+}
+
+#[test]
+fn a_host_given_both_ways_is_served_by_the_tenant_flag_and_said_once() {
+    let root = one_live();
+    let (server, log) = logged(&root, &["--tenant", OLD, "--domains", "domains.json"]);
+    let line = "domain iriref.org is served by --tenant";
+    wait_for(|| says(&log, line) > 0, "the line");
+    // Leaving the set changes nothing for a --tenant host.
+    set_domains(&root, &[(OLD, "suspended")]);
+    std::thread::sleep(Duration::from_secs(5));
+    assert_eq!(server.get(OLD, "/resmud/core").status, 200);
+    assert_eq!(says(&log, line), 1);
+}
+
+#[test]
+fn a_directory_outside_the_root_is_refused() {
+    let root = one_live();
+    let outside = scratch_root();
+    write_site(&outside, "elsewhere", "Foreign");
+    std::os::unix::fs::symlink(outside.join("elsewhere"), root.join("aaa.example"))
+        .expect("symlink");
+    let (server, permission) = with_domains(&root, &[]);
+    set_domains(&root, &[(OLD, "live"), ("aaa.example", "live")]);
+    let answer = settled(permission, "aaa.example");
+    assert_eq!(answer.status, 404, "{}", answer.body);
+    assert!(answer.body.contains("outside --root"), "{}", answer.body);
+    assert_eq!(server.get("aaa.example", "/resmud/core").status, 421);
+}
+
+#[test]
+fn a_live_domain_whose_directory_goes_gets_no_and_the_rest_answer() {
+    let root = one_live();
+    set_domains(&root, &[(OLD, "live"), (NEW, "live")]);
+    let (server, permission) = with_domains(&root, &[]);
+    wait_for(|| ask(permission, NEW).status == 200, "NEW");
+    std::fs::rename(root.join(NEW), root.join("away")).expect("move it");
+    assert_eq!(ask(permission, NEW).status, 404);
+    wait_for(
+        || server.get(NEW, "/resmud/core").status == 421,
+        "NEW dropped",
+    );
+    assert_eq!(server.get(OLD, "/resmud/core").status, 200);
+}
+
+#[test]
+fn a_new_since_starts_from_an_empty_cache() {
+    let root = one_live();
+    let (server, _) = with_domains(&root, &["--cache-files"]);
+    let term = |term: &str| server.get(OLD, "/resmud/core").body.contains(term);
+    assert!(term("Weapon"));
+    write_site(&root, OLD, "Shield");
+    // Suspended and live again between two reads leaves only a new `since`.
+    let next = root.join("domains.json.next");
+    std::fs::write(
+        &next,
+        r#"{"domains":[{"host":"iriref.org","state":"live","since":"2026-12-29T21:00:00Z"}]}"#,
+    )
+    .expect("set");
+    std::fs::rename(next, root.join("domains.json")).expect("set in place");
+    wait_for(|| term("Shield"), "the changed file");
+}

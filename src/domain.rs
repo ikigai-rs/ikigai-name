@@ -216,6 +216,7 @@ pub fn record() -> AsyncFnEndpoint {
                     .input(
                         ArgSpec::new("host")
                             .summary("the domain, a lowercase host name")
+                            .class("http://www.w3.org/2001/XMLSchema#string")
                             .binding(),
                     )
                     .output("application/json"),

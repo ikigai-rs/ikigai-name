@@ -228,6 +228,14 @@ impl Poll {
         }
         for name in set.live() {
             if hosts.contains_key(name) {
+                Self::say(
+                    said,
+                    name,
+                    format!(
+                        "domain {name} is served by --tenant, so its entry in the domain set \
+                         is not used; drop one of the two"
+                    ),
+                );
                 continue;
             }
             let Some(held) = current.hosts.get(name) else {
@@ -244,9 +252,6 @@ impl Poll {
         let mut new: Vec<&str> = set.live().filter(|n| !hosts.contains_key(*n)).collect();
         new.sort_by_key(|n| (set.since(n).unwrap_or_default().to_string(), n.to_string()));
         for name in new {
-            if self.fixed.iter().any(|f| f == name) {
-                continue;
-            }
             match self.admit(name, &hosts).await {
                 Ok(dir) => {
                     *admissions += 1;
