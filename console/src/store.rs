@@ -641,6 +641,8 @@ struct Book {
     // The tables of names this console may change, and their files.
     sheets: Vec<Sheet>,
     leaves: Vec<Leaf>,
+    // The tables left alone, by prefix, and why.
+    left: Vec<(String, String)>,
     // What this request has changed so far.
     made: Vec<Change>,
 }
@@ -1352,7 +1354,7 @@ impl Store {
                 checked
             }
         };
-        let (sheets, leaves) = self.sheets(host, &read)?;
+        let (sheets, leaves, left) = self.sheets(host, &read);
         Ok(Book {
             host: host.to_string(),
             registry: read.value.clone(),
@@ -1360,6 +1362,7 @@ impl Store {
             past: self.past(host)?,
             sheets,
             leaves,
+            left,
             made: Vec::new(),
         })
     }
@@ -1367,8 +1370,9 @@ impl Store {
     /// The tables of a registry that this console may change: a redirect entry's `urn:file:`
     /// table that is there and that the resolver would serve. Any other table is left alone, and
     /// its names are refused as before.
-    fn sheets(&self, host: &str, read: &Checked) -> Result<(Vec<Sheet>, Vec<Leaf>), Error> {
+    fn sheets(&self, host: &str, read: &Checked) -> (Vec<Sheet>, Vec<Leaf>, Vec<(String, String)>) {
         let mut sheets = Vec::new();
+        let mut left = Vec::new();
         let mut leaves: Vec<Leaf> = Vec::new();
         let ceiling = read.registry.limits.max_table_bytes;
         let dir = self.registry_path(host);
@@ -1396,27 +1400,39 @@ impl Store {
                 .unwrap_or_else(|| RedirectStatus::default().code());
             // A file another entry names already: one leaf, so it is prepared and written once.
             if let Some(leaf) = leaves.iter().position(|l| l.path == path) {
-                if ikigai_name::table::check(namespace, &leaves[leaf].read, ceiling).is_ok() {
-                    sheets.push(Sheet {
+                match ikigai_name::table::check(namespace, &leaves[leaf].read, ceiling) {
+                    Ok(_) => sheets.push(Sheet {
                         prefix: prefix.to_string(),
                         status,
                         leaf,
-                    });
+                    }),
+                    Err(why) => left.push((prefix.to_string(), why)),
                 }
                 continue;
             }
             let bytes = match fs::read(&path) {
                 Ok(bytes) => bytes,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(io(&path, e)),
+                // One table that cannot be read is left alone, and the rest answered.
+                Err(e) => {
+                    eprintln!("ikigai-name-console: {}: {e}", path.display());
+                    left.push((
+                        prefix.to_string(),
+                        format!("the table could not be read: {e}"),
+                    ));
+                    continue;
+                }
             };
             // What the resolver asks of a table, its size included: a table it refuses is left
             // alone here too, and never written.
-            if ikigai_name::table::check(namespace, &bytes, ceiling).is_err() {
-                continue;
-            }
-            let Ok(value) = serde_json::from_slice(&bytes) else {
-                continue;
+            let value = match ikigai_name::table::check(namespace, &bytes, ceiling)
+                .and_then(|_| serde_json::from_slice(&bytes).map_err(|e| e.to_string()))
+            {
+                Ok(value) => value,
+                Err(why) => {
+                    left.push((prefix.to_string(), why));
+                    continue;
+                }
             };
             sheets.push(Sheet {
                 prefix: prefix.to_string(),
@@ -1430,7 +1446,7 @@ impl Store {
                 changed: false,
             });
         }
-        Ok((sheets, leaves))
+        (sheets, leaves, left)
     }
 
     /// A domain's record.
@@ -1497,6 +1513,12 @@ impl Store {
         self.book(host)?
             .row(name)
             .ok_or_else(|| Error::NotFound(format!("no name {name} on {host}")))
+    }
+
+    /// The tables this console leaves alone, by the prefix of their entry, and why: one that
+    /// cannot be read, or that the resolver would refuse. Their names are not changed here.
+    pub fn left(&self, host: &str) -> Result<Vec<(String, String)>, Error> {
+        Ok(self.book(host)?.left)
     }
 
     /// The registry, exactly as the resolver reads it.

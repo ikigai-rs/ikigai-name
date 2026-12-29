@@ -1720,3 +1720,36 @@ fn a_table_is_held_to_the_size_the_resolver_reads_before_and_after_a_save() {
         .is_err());
     assert_eq!(std::fs::read(&table).unwrap(), before);
 }
+
+#[tokio::test]
+async fn one_table_that_cannot_be_read_is_left_alone_and_the_rest_answered() {
+    let dir = dir();
+    let (store, kernel, table) = tabled(&dir);
+    std::fs::remove_file(&table).unwrap();
+    std::fs::create_dir(&table).unwrap();
+    // The rest of the domain answers: reads, a list and a write.
+    assert!(store.row(HOST, "doc/a").is_ok());
+    assert!(store.rows(HOST).is_ok());
+    store
+        .commit(HOST, &[point("doc/a", "https://example.org/a2")], AT, "t")
+        .unwrap();
+    // And the API and the page say which table was left alone and why.
+    let me = owner(HOST);
+    let d = ask(&kernel, &me, Verb::Source, &domain(HOST, ""), &[])
+        .await
+        .unwrap();
+    assert_eq!(d["left"][0]["prefix"], "id", "{d}");
+    assert!(
+        d["left"][0]["why"]
+            .as_str()
+            .unwrap()
+            .contains("could not be read"),
+        "{d}"
+    );
+    let part = format!("urn:name:console:part:names~{HOST}");
+    let body = ask(&kernel, &me, Verb::Source, &part, &[])
+        .await
+        .unwrap()
+        .to_string();
+    assert!(body.contains("The table of id is left alone"), "{body}");
+}

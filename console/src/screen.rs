@@ -458,6 +458,14 @@ async fn names(inv: &Invocation<'_>, host: &str, arg: &str) -> Result<Node, Erro
         "live" => said.push(link("Check that its DNS points here", &setup)),
         _ => {}
     }
+    // A table this console cannot read or would not write: its names are shown nowhere here.
+    for left in d["left"].as_array().into_iter().flatten() {
+        said.push(text(&format!(
+            "The table of {} is left alone, and its names are not shown or changed here: {}.",
+            s(left, "prefix"),
+            s(left, "why").trim_end_matches('.')
+        )));
+    }
     said.push(heading(2, "Names"));
     if total > 5 {
         said.push(ask(

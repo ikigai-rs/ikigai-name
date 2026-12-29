@@ -470,6 +470,11 @@ async fn domain_json(inv: &Invocation<'_>, store: &Store, host: &str) -> Result<
         "names": rows.len() - retired,
         "retired": retired,
         "changed": (!changed.is_empty()).then_some(changed),
+        "left": store
+            .left(host)?
+            .into_iter()
+            .map(|(prefix, why)| json!({"prefix": prefix, "why": why}))
+            .collect::<Vec<_>>(),
         "may": {
             "change": inv.capability.satisfies(&format!("{CAP_WRITE}{host}")),
             "operate": inv.capability.satisfies(CAP_OPERATE),
