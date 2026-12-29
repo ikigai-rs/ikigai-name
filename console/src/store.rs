@@ -21,9 +21,12 @@
 //! is: it reads, changes, tries, undoes and exports both the same way, and the history is one.
 //! A table is a second file of the same folder, kept by the same promises: a changed table is
 //! prepared beside itself (`id.names.json.next.{id}.{digest}`), recorded in the history with the
-//! rest of its request, and renamed into place before the registry is. [`Store::open`] finishes
-//! the renames of a request whose record is whole and whose files still hold what the request
-//! read, and otherwise removes the request's record and every file it prepared.
+//! rest of its request (whose files are listed in `{root}/console/{host}/saving.json` until renamed),
+//! and renamed into place before the registry is. Whatever happens, a row that changed has its
+//! record: [`Store::open`] finishes each rename of a request whose record is whole and whose file
+//! still holds what the request read; a file edited by hand keeps the edit, and the record of what
+//! was renamed stays and says in `unsaved` what was not. A request that renamed nothing is removed
+//! with every file it prepared. A rename that fails part way while running is settled the same way.
 //!
 //! **An edit made to a registry by hand is seen, and never overwritten unread.** A name whose
 //! answer is not the one the history left has a version of its own, so a write that states the
@@ -135,7 +138,6 @@ struct Saving {
     files: Vec<(PathBuf, Vec<String>)>,
 }
 
-#[cfg(any(test, debug_assertions))]
 thread_local! {
     static FAIL_RENAME: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
@@ -143,13 +145,11 @@ thread_local! {
 /// For tests: the rename of the `n`th file of the next save on this thread fails, as it does on
 /// a file made immutable.
 #[doc(hidden)]
-#[cfg(any(test, debug_assertions))]
 pub fn fail_rename_at(n: Option<usize>) {
     FAIL_RENAME.with(|f| f.set(n));
 }
 
 fn rename_file(from: &Path, to: &Path, _n: usize) -> std::io::Result<()> {
-    #[cfg(any(test, debug_assertions))]
     if FAIL_RENAME.with(|f| f.get()) == Some(_n) {
         FAIL_RENAME.with(|f| f.set(None));
         return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
@@ -575,8 +575,9 @@ struct Leaf {
     path: PathBuf,
     /// The bytes as read, to see an edit made meanwhile.
     read: Arc<Vec<u8>>,
-    /// What they say, and what this request has made of it.
-    value: Value,
+    /// What they say, and what this request has made of it: shared with the next request until
+    /// this one changes it.
+    value: Arc<Value>,
     /// Whether this request changed it.
     changed: bool,
 }
@@ -627,13 +628,14 @@ impl Leaf {
             Answer::Retired { reason } => json!({"name": below, "retired": reason}),
             Answer::Managed { .. } => return,
         };
-        if !self.value.is_object() {
-            self.value = json!({});
+        let value = Arc::make_mut(&mut self.value);
+        if !value.is_object() {
+            *value = json!({});
         }
-        if !self.value["rows"].is_array() {
-            self.value["rows"] = json!([]);
+        if !value["rows"].is_array() {
+            value["rows"] = json!([]);
         }
-        let rows = self.value["rows"].as_array_mut().expect("just set");
+        let rows = value["rows"].as_array_mut().expect("just set");
         match rows
             .iter_mut()
             .find(|r| r.get("name").and_then(Value::as_str) == Some(below))
@@ -1151,9 +1153,17 @@ pub struct Store {
     past: Mutex<HashMap<String, LastRead>>,
     // Each registry as last checked, used again only while the file holds the same bytes.
     checked: Mutex<HashMap<String, Checked>>,
+    // Each table as last checked, by its file and the entry that names it, used again only
+    // while the registry and the file hold the same bytes: a table is long, and checking and
+    // reading it for every question is what costs.
+    tables: Mutex<HashMap<(PathBuf, String), Table>>,
     // The lock file, held while this store lives.
     _held: File,
 }
+
+/// A table as last checked: the registry it was checked under, its bytes, and what they say or
+/// why the resolver refuses them.
+type Table = (Arc<Vec<u8>>, Arc<Vec<u8>>, Result<Arc<Value>, String>);
 
 const PENDING: &str = "registry.next.";
 const TABLE_PENDING: &str = ".next.";
@@ -1186,6 +1196,7 @@ impl Store {
             writing: Mutex::new(()),
             past: Mutex::default(),
             checked: Mutex::default(),
+            tables: Mutex::default(),
             _held: held,
         };
         for host in store.hosts()? {
@@ -1571,10 +1582,28 @@ impl Store {
                 }
             };
             // What the resolver asks of a table, its size included: a table it refuses is left
-            // alone here too, and never written.
-            let value = match ikigai_name::table::check(namespace, &bytes, ceiling)
-                .and_then(|_| serde_json::from_slice(&bytes).map_err(|e| e.to_string()))
-            {
+            // alone here too, and never written. Checked once for each content, as the registry.
+            let key = (path.clone(), prefix.to_string());
+            let kept = self
+                .tables
+                .lock()
+                .ok()
+                .and_then(|t| t.get(&key).cloned())
+                .filter(|(under, b, _)| Arc::ptr_eq(under, &read.bytes) && **b == bytes);
+            let (bytes, said) = match kept {
+                Some((_, bytes, said)) => (bytes, said),
+                None => {
+                    let said = ikigai_name::table::check(namespace, &bytes, ceiling)
+                        .and_then(|_| serde_json::from_slice(&bytes).map_err(|e| e.to_string()))
+                        .map(Arc::new);
+                    let bytes = Arc::new(bytes);
+                    if let Ok(mut tables) = self.tables.lock() {
+                        tables.insert(key, (read.bytes.clone(), bytes.clone(), said.clone()));
+                    }
+                    (bytes, said)
+                }
+            };
+            let value = match said {
                 Ok(value) => value,
                 Err(why) => {
                     left.push((prefix.to_string(), why));
@@ -1588,7 +1617,7 @@ impl Store {
             });
             leaves.push(Leaf {
                 path,
-                read: Arc::new(bytes),
+                read: bytes,
                 value,
                 changed: false,
             });
@@ -1850,7 +1879,7 @@ impl Store {
         // And a whole table for one bad row.
         let mut tables = Vec::new();
         for (n, leaf) in book.leaves.iter().enumerate().filter(|(_, l)| l.changed) {
-            let mut table = serde_json::to_vec_pretty(&leaf.value)
+            let mut table = serde_json::to_vec_pretty(&*leaf.value)
                 .map_err(|e| Error::Endpoint(e.to_string()))?;
             table.push(b'\n');
             for sheet in book.sheets.iter().filter(|s| s.leaf == n) {

@@ -1366,6 +1366,12 @@ fn names_move_from_entries_to_a_table_with_every_answer_and_version_unchanged() 
         .iter()
         .map(|n| store.resolve(HOST, n).unwrap())
         .collect();
+    // An address below a name: the entry answers for everything under it.
+    let below = store.resolve(HOST, "id/ann/cv").unwrap();
+    assert!(
+        matches!(&below, Resolved::Answers { by, answer: Answer::Live { .. } } if by == "id/ann"),
+        "{below:?}"
+    );
     drop(store);
     // The move, by hand: one entry `id` with a table whose rows say what the entries said.
     let at = dir.0.join("domain").join(HOST);
@@ -1403,6 +1409,10 @@ fn names_move_from_entries_to_a_table_with_every_answer_and_version_unchanged() 
         };
         assert!(matches!(now, Resolved::Answers { by, answer } if by == "id" && answer == was));
     }
+    // A row answers only for itself: below it the console answers nothing of its own, and the
+    // resolver answers 404 (303 before the move, and 410 to 404 below a retired name).
+    let below = store.resolve(HOST, "id/ann/cv").unwrap();
+    assert!(!matches!(below, Resolved::Answers { .. }), "{below:?}");
     // And the history goes on: undo of the retirement brings bob back, now as a row.
     let last = store.changes(HOST).unwrap().last().unwrap().id;
     store.commit(HOST, &[undo(last)], AT, "t").unwrap();
@@ -1931,4 +1941,23 @@ fn a_table_that_is_a_link_or_behind_a_linked_folder_is_left_alone() {
         .commit(HOST, &[point("id/ann", "https://example.org/x")], AT, "t")
         .unwrap_err();
     assert!(left_behind(&dir).is_empty());
+}
+
+/// How long one question about a name outside the table takes beside a table of 20,000 rows.
+/// `cargo test -p ikigai-name-console --release --test console -- --ignored --nocapture cost`
+#[test]
+#[ignore = "a measurement"]
+fn cost_of_a_name_beside_a_table_of_twenty_thousand_rows() {
+    let dir = dir();
+    let (store, _, table) = tabled(&dir);
+    let rows: Vec<Value> = (0..20_000)
+        .map(|n| json!({"name": format!("n{n}"), "target": format!("https://example.org/{n}")}))
+        .collect();
+    std::fs::write(&table, json!({ "rows": rows }).to_string()).unwrap();
+    store.row(HOST, "doc/a").unwrap();
+    let at = std::time::Instant::now();
+    for _ in 0..50 {
+        store.row(HOST, "doc/a").unwrap();
+    }
+    println!("one name outside the table: {:?}", at.elapsed() / 50);
 }
