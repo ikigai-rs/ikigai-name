@@ -1689,3 +1689,34 @@ fn two_entries_that_name_one_table_share_one_file_and_say_so() {
         .collect();
     assert!(files.is_empty(), "{files:?}");
 }
+
+#[test]
+fn a_table_is_held_to_the_size_the_resolver_reads_before_and_after_a_save() {
+    let dir = dir();
+    let (store, _, table) = tabled(&dir);
+    let registry = dir.0.join("domain").join(HOST).join("registry.json");
+    let size = std::fs::read(&table).unwrap().len();
+    let limited = |limit: usize| {
+        let mut value: Value = serde_json::from_slice(&std::fs::read(&registry).unwrap()).unwrap();
+        value["limits"] = json!({"max_table_bytes": limit});
+        std::fs::write(&registry, value.to_string()).unwrap();
+    };
+    // Room for the table as it is, and not for it written out again with one more row.
+    limited(size + 10);
+    assert!(store.row(HOST, "id/ann").is_ok());
+    let before = std::fs::read(&table).unwrap();
+    let refused = store
+        .commit(HOST, &[point("id/new", "https://example.org/new")], AT, "t")
+        .unwrap_err();
+    assert!(matches!(refused, Error::Conflict(_)), "{refused:?}");
+    assert!(refused.to_string().contains("max_table_bytes"), "{refused}");
+    assert_eq!(std::fs::read(&table).unwrap(), before);
+    assert!(store.changes(HOST).unwrap().is_empty());
+    // A table the resolver would refuse to read is left alone.
+    limited(size - 1);
+    assert!(store.row(HOST, "id/ann").is_err());
+    assert!(store
+        .commit(HOST, &[point("id/ann", "https://example.org/x")], AT, "t")
+        .is_err());
+    assert_eq!(std::fs::read(&table).unwrap(), before);
+}

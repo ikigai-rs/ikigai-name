@@ -1370,6 +1370,7 @@ impl Store {
     fn sheets(&self, host: &str, read: &Checked) -> Result<(Vec<Sheet>, Vec<Leaf>), Error> {
         let mut sheets = Vec::new();
         let mut leaves: Vec<Leaf> = Vec::new();
+        let ceiling = read.registry.limits.max_table_bytes;
         let dir = self.registry_path(host);
         let dir = dir.parent().unwrap_or(Path::new("."));
         let entries = read.value["namespaces"].as_array().into_iter().flatten();
@@ -1395,7 +1396,7 @@ impl Store {
                 .unwrap_or_else(|| RedirectStatus::default().code());
             // A file another entry names already: one leaf, so it is prepared and written once.
             if let Some(leaf) = leaves.iter().position(|l| l.path == path) {
-                if ikigai_name::table::Table::parse_for(namespace, &leaves[leaf].read).is_ok() {
+                if ikigai_name::table::check(namespace, &leaves[leaf].read, ceiling).is_ok() {
                     sheets.push(Sheet {
                         prefix: prefix.to_string(),
                         status,
@@ -1409,7 +1410,9 @@ impl Store {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(io(&path, e)),
             };
-            if ikigai_name::table::Table::parse_for(namespace, &bytes).is_err() {
+            // What the resolver asks of a table, its size included: a table it refuses is left
+            // alone here too, and never written.
+            if ikigai_name::table::check(namespace, &bytes, ceiling).is_err() {
                 continue;
             }
             let Ok(value) = serde_json::from_slice(&bytes) else {
@@ -1678,7 +1681,8 @@ impl Store {
             table.push(b'\n');
             for sheet in book.sheets.iter().filter(|s| s.leaf == n) {
                 if let Some(namespace) = registry.lookup(&sheet.prefix) {
-                    ikigai_name::table::Table::parse_for(namespace, &table).map_err(|e| {
+                    let ceiling = registry.limits.max_table_bytes;
+                    ikigai_name::table::check(namespace, &table, ceiling).map_err(|e| {
                         Error::Conflict(format!(
                             "the table of {} would be refused: {e}",
                             sheet.prefix
