@@ -45,7 +45,7 @@
 //! minted, which is the one failure a permanence service must not have.
 
 use crate::registry::{
-    ClaimError, Namespace, RedirectStatus, Registry, Repository, Rule, Strategy,
+    ClaimError, Names, Namespace, RedirectStatus, Registry, Repository, Rule, Strategy,
 };
 use crate::resolution::{unclaimed, visible};
 use crate::rules::STATUS_CHOICES;
@@ -203,14 +203,7 @@ fn strategy_from_args(inv: &Invocation<'_>) -> Result<Strategy> {
     match named.as_str() {
         "hosted" => Ok(Strategy::Hosted {
             source: required(inv, "source")?,
-            names: match inv.inline_str("names") {
-                Ok(value) => serde_json::from_value(serde_json::Value::String(value.to_string()))
-                    .map_err(|_| Error::InvalidArgument {
-                    name: "names".into(),
-                    detail: "write any, exact or terms".into(),
-                })?,
-                Err(_) => Default::default(),
-            },
+            names: names_arg(inv, "write any, exact or terms")?.unwrap_or_default(),
             documents: match inv.inline_str("documents") {
                 Ok(value) => serde_json::from_str(value).map_err(|e| Error::InvalidArgument {
                     name: "documents".into(),
@@ -219,14 +212,25 @@ fn strategy_from_args(inv: &Invocation<'_>) -> Result<Strategy> {
                 Err(_) => Vec::new(),
             },
         }),
-        "redirect" => Ok(Strategy::Redirect {
-            target: required(inv, "target")?,
-            status: status_arg(inv)?,
-            rules: rules_arg(inv)?,
-            // A table is named by editing the registry; claiming writes none.
-            table: None,
-            names: Default::default(),
-        }),
+        "redirect" => {
+            let names = names_arg(inv, "a redirect's names are any or exact")?;
+            // With `names=exact` there may be no target: a name with no row and no rule
+            // is then not held. The strategy's own check refuses a missing one otherwise.
+            let target = match names {
+                Some(Names::Exact) => inv
+                    .inline_str("target")
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_default(),
+                _ => required(inv, "target")?,
+            };
+            Ok(Strategy::Redirect {
+                target,
+                status: status_arg(inv)?,
+                rules: rules_arg(inv)?,
+                table: table_arg(inv),
+                names: names.unwrap_or_default(),
+            })
+        }
         "mirror" => Ok(Strategy::Mirror {
             origin: required(inv, "origin")?,
         }),
@@ -252,6 +256,64 @@ fn strategy_from_args(inv: &Invocation<'_>) -> Result<Strategy> {
             detail: format!("unknown strategy {other:?} (hosted, redirect, mirror, content)"),
         }),
     }
+}
+
+/// The optional `names`: `None` when the call leaves it out.
+fn names_arg(inv: &Invocation<'_>, choices: &str) -> Result<Option<Names>> {
+    let Ok(value) = inv.inline_str("names") else {
+        return Ok(None);
+    };
+    serde_json::from_value(serde_json::Value::String(value.trim().to_string()))
+        .map(Some)
+        .map_err(|_| Error::InvalidArgument {
+            name: "names".into(),
+            detail: choices.into(),
+        })
+}
+
+/// The optional `table` of a redirect: the IRI of its table of names. Empty, as left
+/// out, names none; the strategy's own check refuses one that is not an IRI.
+fn table_arg(inv: &Invocation<'_>) -> Option<String> {
+    inv.inline_str("table")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Refuse a redirect update that would silently drop the table or `names: exact`
+/// the held entry sets: a Sink replaces the strategy whole, and without them a name
+/// the table retires, or one it does not hold, would redirect to the target again.
+/// Naming the field with an explicit value (`table=` empty, `names=any`) drops it.
+fn refuse_dropped_table(held: &Strategy, inv: &Invocation<'_>, prefix: &str) -> Result<()> {
+    let Strategy::Redirect { table, names, .. } = held else {
+        return Ok(());
+    };
+    if inv.inline_str("strategy").map(str::trim) != Ok("redirect") {
+        return Ok(());
+    }
+    if let (Some(iri), Err(_)) = (table, inv.inline_str("table")) {
+        return Err(Error::InvalidArgument {
+            name: "table".into(),
+            detail: format!(
+                "the namespace {prefix:?} reads its names from the table {iri}, and this \
+                 update names no table, so it would drop the table and every name it retires \
+                 would redirect again; nothing was written. Send table={iri} to keep it, or \
+                 table= with no value to drop it"
+            ),
+        });
+    }
+    if *names == Names::Exact && inv.inline_str("names").is_err() {
+        return Err(Error::InvalidArgument {
+            name: "names".into(),
+            detail: format!(
+                "the namespace {prefix:?} holds only the names its table and rules hold \
+                 (names=exact), and this update leaves names out, so every other name would \
+                 redirect to the target; nothing was written. Send names=exact to keep it, \
+                 or names=any to drop it"
+            ),
+        });
+    }
+    Ok(())
 }
 
 /// The `entries` of a content namespace.
@@ -327,6 +389,29 @@ fn repository_spec() -> ArgSpec {
         .class(XSD_STRING)
 }
 
+fn names_spec() -> ArgSpec {
+    ArgSpec::new("names")
+        .summary(
+            "which names to answer; omitted means any. hosted: any, exact or terms; redirect: \
+             any or exact, where exact needs no target and a name with no row and no rule is \
+             not held",
+        )
+        .one_of(["any", "exact", "terms"])
+        .optional()
+        .class(XSD_STRING)
+}
+
+fn table_spec() -> ArgSpec {
+    ArgSpec::new("table")
+        .summary(
+            "redirect: the IRI of the table of names the kernel reads, e.g. \
+             urn:file:acme.names.json; an update to a namespace that has one must name it \
+             again, or send it empty to drop it",
+        )
+        .optional()
+        .class(XSD_STRING)
+}
+
 fn rules_spec() -> ArgSpec {
     ArgSpec::new("rules")
         .summary(
@@ -377,9 +462,17 @@ fn claim_error(prefix: &str, error: ClaimError) -> Error {
             name: "status".into(),
             detail: format!("the namespace {prefix:?}: {bad}"),
         },
-        bad @ ClaimError::BadTable(_) => Error::InvalidArgument {
-            name: "target".into(),
-            detail: format!("the namespace {prefix:?}: {bad}"),
+        ClaimError::BadTable(ref why) => Error::InvalidArgument {
+            // The clause says which of the three it is about.
+            name: if why.starts_with("a redirect's names") {
+                "names"
+            } else if why.starts_with("its table") {
+                "table"
+            } else {
+                "target"
+            }
+            .into(),
+            detail: format!("the namespace {prefix:?}: {error}"),
         },
         bad @ ClaimError::BadContent(_) => Error::InvalidArgument {
             name: "entries".into(),
@@ -483,14 +576,15 @@ pub fn claim() -> AsyncFnEndpoint {
                     )
                     .input(
                         ArgSpec::new("target")
-                            .summary("redirect: where the owner serves it")
+                            .summary("redirect: where the owner serves it; optional with names=exact")
                             .optional()
                             .class(XSD_STRING),
                     )
                     .input(status_spec())
                     .input(rules_spec())
                     .input(repository_spec())
-                    .input(ArgSpec::new("names").summary("hosted: which names to answer; omitted means any").one_of(["any", "exact", "terms"]).optional().class(XSD_STRING))
+                    .input(names_spec())
+                    .input(table_spec())
                     .input(ArgSpec::new("documents").summary("hosted: additional document names, as a JSON list of full paths or claimed IRIs").optional().class(XSD_STRING))
                     .input(
                         ArgSpec::new("origin")
@@ -538,6 +632,7 @@ pub fn admin() -> AsyncFnEndpoint {
                     format!("retired {prefix}\t{reason}\n")
                 }
                 _ => {
+                    refuse_dropped_table(&entry.strategy, inv, &prefix)?;
                     entry.strategy = strategy_from_args(inv)?;
                     entry.repository = repository_arg(inv)?;
                     entry.check().map_err(|e| claim_error(&prefix, e))?;
@@ -579,14 +674,15 @@ pub fn admin() -> AsyncFnEndpoint {
                     )
                     .input(
                         ArgSpec::new("target")
-                            .summary("redirect: where the owner serves it")
+                            .summary("redirect: where the owner serves it; optional with names=exact")
                             .optional()
                             .class(XSD_STRING),
                     )
                     .input(status_spec())
                     .input(rules_spec())
                     .input(repository_spec())
-                    .input(ArgSpec::new("names").summary("hosted: which names to answer; omitted means any").one_of(["any", "exact", "terms"]).optional().class(XSD_STRING))
+                    .input(names_spec())
+                    .input(table_spec())
                     .input(ArgSpec::new("documents").summary("hosted: additional document names, as a JSON list of full paths or claimed IRIs").optional().class(XSD_STRING))
                     .input(
                         ArgSpec::new("origin")

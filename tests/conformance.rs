@@ -739,6 +739,8 @@ fn suite() -> Suite {
                 .binding("prefix", "tabled")
                 .capability(Capability::scoped([admin_scope("tabled")])),
         )
+        // What a lookup reads instead of the table: its content ID.
+        .fixture(Fixture::new("table-id", Verb::Source).binding("prefix", "tabled"))
         .fixture(
             Fixture::new(GIT_STATUS, Verb::Source)
                 .binding("prefix", "gitns")
@@ -842,8 +844,8 @@ fn declared(suite: Suite) -> Suite {
 /// held to a weaker standard.
 fn assert_shape(report: &Report) {
     assert_eq!(
-        report.endpoints, 34,
-        "twenty-four module endpoints, ten fixtures: {report}"
+        report.endpoints, 35,
+        "twenty-five module endpoints, ten fixtures: {report}"
     );
     // registry, resolve, docs, style, document, doc, health, active/rule/miss counts, report, git-source,
     // git-status: one Source each; claim, flush and git-refresh: one Sink each; admin: Sink +
@@ -851,8 +853,8 @@ fn assert_shape(report: &Report) {
     // and validator a repository reads through: one each.
     // resolution, resolution-iri and delegate, and the client delegation reads through:
     // one Source each.
-    // table-row, table-rows and the table they read: one Source each.
-    assert_eq!(report.actions, 38, "{report}");
+    // table-row, table-rows, table-id and the table they read: one Source each.
+    assert_eq!(report.actions, 39, "{report}");
     assert_eq!(
         report.checks.skipped().count(),
         0,
@@ -945,6 +947,7 @@ fn assert_unprobed_only_live_bodies(report: &Report) {
         MONTHLY_REPORT,
         REPORT,
         RULE_COUNT,
+        "table-id",
         "table-row",
         "table-rows",
     ]);
@@ -2051,8 +2054,8 @@ fn conforms_over_the_real_engine() {
     assert!(report.is_clean(), "{report}");
     assert_nothing_unprobed(&report);
     assert_eq!(
-        report.endpoints, 37,
-        "twenty-four, nine fixtures, four forms: {report}"
+        report.endpoints, 38,
+        "twenty-five, nine fixtures, four forms: {report}"
     );
 
     // The page is real: every term the vocabulary defines, none it does not.
@@ -2145,6 +2148,7 @@ fn the_manifold_states_the_contract() {
                 ("rules", false),
                 ("repository", false),
                 ("names", false),
+                ("table", false),
                 ("documents", false),
                 ("origin", false),
                 ("entries", false),
@@ -2167,6 +2171,7 @@ fn the_manifold_states_the_contract() {
                 ("rules", false),
                 ("repository", false),
                 ("names", false),
+                ("table", false),
                 ("documents", false),
                 ("origin", false),
                 ("entries", false),

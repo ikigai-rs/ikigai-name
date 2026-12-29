@@ -335,6 +335,7 @@ pub fn space() -> ikigai_core::EndpointSpace {
         // One row before the list: the list's trailing `:name` is the row's prefix.
         .bind(template(table::ROW_TEMPLATE), table::row())
         .bind(template(table::ROWS_TEMPLATE), table::rows())
+        .bind(template(table::ID_TEMPLATE), table::id())
         .named(ikigai_core::space_iri("name"))
 }
 

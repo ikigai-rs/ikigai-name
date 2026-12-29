@@ -731,7 +731,7 @@ fn routes(with_git: bool) -> RouteTable {
 }
 
 /// Validate through the same registry face as serving, then read every hosted or
-/// mirrored source, including private namespaces. Only the file read capability
+/// mirrored source and every redirect's table, including private namespaces. Only the file read capability
 /// is granted: no owner, write, network, secret, timer or listener is needed.
 async fn check_site(dir: &std::path::Path, registry: &str, tenant: Option<&str>) -> Result<()> {
     let names = EndpointSpace::new()
@@ -763,6 +763,12 @@ async fn check_site(dir: &std::path::Path, registry: &str, tenant: Option<&str>)
         let source = match &namespace.strategy {
             ikigai_name::registry::Strategy::Hosted { source, .. } => source,
             ikigai_name::registry::Strategy::Mirror { origin } => origin,
+            ikigai_name::registry::Strategy::Redirect {
+                table: Some(table), ..
+            } => {
+                check_table(&kernel, &capability, &registry, namespace, table).await?;
+                continue;
+            }
             _ => continue,
         };
         let prefix = &namespace.prefix;
@@ -788,6 +794,28 @@ async fn check_site(dir: &std::path::Path, registry: &str, tenant: Option<&str>)
             )));
         }
     }
+    Ok(())
+}
+
+/// Read the table a redirect namespace names and hold it to what serving holds it to:
+/// `limits.max_table_bytes` and every row. The refusal names the namespace, the table
+/// and the row, as the owner and the log are told.
+async fn check_table(
+    kernel: &Kernel,
+    capability: &Capability,
+    registry: &ikigai_name::registry::Registry,
+    namespace: &ikigai_name::registry::Namespace,
+    table: &str,
+) -> Result<()> {
+    let refused =
+        |why: String| Error::Endpoint(ikigai_name::table::refusal(&namespace.prefix, table, &why));
+    let iri = Iri::parse(table).map_err(|e| refused(format!("its IRI is not one: {e}")))?;
+    let stored = kernel
+        .issue(Request::new(Verb::Source, iri), capability)
+        .await
+        .map_err(|e| refused(format!("it cannot be read: {e}")))?;
+    ikigai_name::table::check(namespace, &stored.bytes, registry.limits.max_table_bytes)
+        .map_err(refused)?;
     Ok(())
 }
 

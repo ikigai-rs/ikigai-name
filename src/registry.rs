@@ -51,6 +51,11 @@ impl Names {
     }
 }
 
+/// A redirect's `names`, where `null` is the default, as if it were left out.
+fn names_or_null<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Names, D::Error> {
+    Ok(Option::<Names>::deserialize(d)?.unwrap_or_default())
+}
+
 /// How a claimed namespace produces its answer.
 ///
 /// The three cases are why this is a resolver rather than a redirector: a
@@ -88,7 +93,11 @@ pub enum Strategy {
         table: Option<String>,
         /// `exact`: a name with no row and no rule is not held, and `target` is not
         /// used. Omitted means `any`: the namespace's `target` answers it.
-        #[serde(default, skip_serializing_if = "Names::is_any")]
+        #[serde(
+            default,
+            deserialize_with = "names_or_null",
+            skip_serializing_if = "Names::is_any"
+        )]
         names: Names,
     },
     /// A cached copy is served, but `origin` remains the source of truth, so
@@ -676,14 +685,15 @@ fn refuse_by_name(raw: &serde_json::Value) -> Option<LoadError> {
 }
 
 fn redirect_refusal(entry: &serde_json::Value) -> Option<ClaimError> {
-    if let Some(value) = entry.get("names") {
+    // `null` is as if the key were left out, for `names` and `table` alike.
+    if let Some(value) = entry.get("names").filter(|v| !v.is_null()) {
         if !matches!(value.as_str(), Some("any" | "exact")) {
             return Some(ClaimError::BadTable(format!(
                 "a redirect's names must be any or exact, and {value} is not one of them"
             )));
         }
     }
-    if let Some(value) = entry.get("table") {
+    if let Some(value) = entry.get("table").filter(|v| !v.is_null()) {
         if !value.is_string() {
             return Some(ClaimError::BadTable(format!(
                 "its table must be the IRI of a document, and {value} is not one"
