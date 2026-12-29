@@ -26,7 +26,7 @@
 
 use crate::history::{as_of_arg, as_of_input, when, AsOf};
 use crate::iri::name_key;
-use crate::registry::{Namespace, Registry, Strategy};
+use crate::registry::{Namespace, Redirected, Registry, Strategy};
 use crate::stat::{self, Seen};
 use crate::tenant::tenant_of;
 use ikigai_core::{
@@ -90,6 +90,8 @@ name:headSeq a rdf:Property ; rdfs:domain name:Resolution ;
     rdfs:label "head sequence" ; rdfs:comment "For a delegated namespace, the sequence number of the stored delegation head that answered." .
 name:headDigest a rdf:Property ; rdfs:domain name:Resolution ;
     rdfs:label "head digest" ; rdfs:comment "For a delegated namespace, the digest of the stored delegation head that answered." .
+name:row a rdf:Property ; rdfs:domain name:Resolution ;
+    rdfs:label "row" ; rdfs:comment "For a redirect, the name of the table row that answered." .
 name:mediaType a rdf:Property ; rdfs:domain name:Resolution ;
     rdfs:label "media type" ; rdfs:comment "For content, the media type its owner declares." .
 "#;
@@ -115,6 +117,9 @@ pub struct Resolution {
     /// For a redirect, the `match` of the rule that answered, if one did.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rule: Option<String>,
+    /// For a redirect, the name of the table row that answered, if one did.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub row: Option<String>,
     /// The host it was resolved for, when it was resolved for one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tenant: Option<String>,
@@ -150,6 +155,9 @@ impl Resolution {
         if let Some(rule) = &self.rule {
             line.push_str(&format!("\t{rule}"));
         }
+        if let Some(row) = &self.row {
+            line.push_str(&format!("\trow:{row}"));
+        }
         if let (Some(seq), Some(digest)) = (self.head_seq, &self.head_digest) {
             line.push_str(&format!("\thead:{seq}:{digest}"));
         }
@@ -179,6 +187,9 @@ impl Resolution {
         }
         if let Some(rule) = &self.rule {
             field("rule", literal(rule));
+        }
+        if let Some(row) = &self.row {
+            field("row", literal(row));
         }
         if let Some(tenant) = &self.tenant {
             field("tenant", literal(tenant));
@@ -325,8 +336,10 @@ pub(crate) fn resolution(
     tenant: Option<&str>,
     at: Option<&AsOf>,
     gateway: Option<&str>,
+    table: Option<&crate::table::Table>,
 ) -> Result<Resolution> {
     let mut content = (None, None, None);
+    let mut row = None;
     let (target, status, rule) = match &namespace.strategy {
         Strategy::Content { .. } => {
             let (cid, media_type) = content_of(namespace, name, at)?.ok_or_else(|| {
@@ -343,9 +356,19 @@ pub(crate) fn resolution(
         Strategy::Hosted { source, .. } => (source.clone(), None, None),
         Strategy::Mirror { origin } => (origin.clone(), None, None),
         Strategy::Redirect { .. } => {
-            let found = namespace.redirection(name).ok_or_else(|| {
-                Error::Endpoint("name: a redirect namespace named no target".into())
-            })?;
+            let found = match namespace.redirected(name, table) {
+                Some(Redirected::To(found)) => found,
+                Some(Redirected::Retired { row, reason }) => {
+                    return Err(retired_row(&namespace.prefix, &row, &reason, at))
+                }
+                Some(Redirected::NotHeld) => return Err(not_held(namespace, name, at)),
+                None => {
+                    return Err(Error::Endpoint(
+                        "name: a redirect namespace named no target".into(),
+                    ))
+                }
+            };
+            row = found.row.clone();
             (
                 found.target,
                 Some(found.status.code()),
@@ -376,6 +399,7 @@ pub(crate) fn resolution(
         target,
         status,
         rule,
+        row,
         tenant: tenant.map(str::to_string),
         as_of: at.map(ToString::to_string),
         gateway: content.0,
@@ -384,6 +408,23 @@ pub(crate) fn resolution(
         head_seq: namespace.head.as_ref().map(|h| h.seq),
         head_digest: namespace.head.as_ref().map(|h| h.digest.clone()),
     })
+}
+
+/// The answer for a name a table row retires: Gone, which HTTP answers 410.
+pub(crate) fn retired_row(prefix: &str, row: &str, reason: &str, at: Option<&AsOf>) -> Error {
+    Error::Gone(format!(
+        "name: {row:?} of the namespace {prefix:?} is retired{}: {reason}",
+        when(at)
+    ))
+}
+
+/// The answer for a name an exact redirect namespace does not hold.
+pub(crate) fn not_held(namespace: &Namespace, name: &str, at: Option<&AsOf>) -> Error {
+    Error::NotFound(format!(
+        "name: {name:?} is not a name of the namespace {:?}{}",
+        namespace.prefix,
+        when(at)
+    ))
 }
 
 /// Which of an upstream's faces a delegation reads.
@@ -629,25 +670,29 @@ pub(crate) async fn resolve_in(
 ) -> Result<Representation> {
     let at = as_of_arg(inv)?;
     let registry = crate::load_at(inv, at.as_ref()).await?;
-    // The ceiling is this deployment's today, whatever a past file allowed, as for the
-    // document (see `crate::document`); which namespace meant what is the past's.
-    let ceiling = match &at {
-        Some(_) => crate::load(inv).await?.limits.max_document_bytes,
-        None => registry.limits.max_document_bytes,
+    // The ceilings are this deployment's today, whatever a past file allowed, as for
+    // the document (see `crate::document`); which namespace meant what is the past's.
+    let limits = match &at {
+        Some(_) => crate::load(inv).await?.limits,
+        None => registry.limits.clone(),
     };
+    let ceiling = limits.max_document_bytes;
     match answer(&registry, name, inv.capability, at.as_ref())? {
         Answer::Delegated(upstream) => {
             forward(inv, upstream, name, Face::Resolution, Some(face)).await
         }
         Answer::Claimed(namespace) => {
             crate::names::check(inv, namespace, name, at.as_ref(), ceiling, seen).await?;
-            stat::note_redirect(seen, inv, at.as_ref(), namespace, name);
+            let table =
+                crate::table::read(inv, namespace, at.as_ref(), limits.max_table_bytes).await?;
+            stat::note_redirect(seen, inv, at.as_ref(), namespace, name, table.as_deref());
             let found = resolution(
                 namespace,
                 name,
                 tenant_of(inv.capability),
                 at.as_ref(),
                 registry.gateway.as_deref(),
+                table.as_deref(),
             )?;
             // The kernel clamps to the registry's expiry, and in terms mode
             // also tracks the vocabulary read by the membership check above.
@@ -775,6 +820,7 @@ mod tests {
             "urn:urnid:acme:a",
             Some("urnid.org"),
             Some(&at),
+            None,
             None,
         )
         .expect("resolves");

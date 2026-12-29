@@ -114,6 +114,12 @@ name = "server_http"
 path = "tests/server_http.rs"
 required-features = ["server"]
 
+# A redirect namespace's table of names, through the real binary.
+[[test]]
+name = "name_table_http"
+path = "tests/name_table_http.rs"
+required-features = ["server"]
+
 # The Host-keyed tenants, through the real binary, so the same feature applies.
 [[test]]
 name = "tenancy_http"

@@ -224,3 +224,116 @@ fn the_plain_server_cannot_be_told_to_make_target_probes() {
         &["need a build with the git feature"],
     );
 }
+
+/// A registry whose redirect `away` names a table of names (ledger #5412).
+fn with_table(limits: &str) -> String {
+    GOOD.replace("{\"namespaces\"", &format!("{{{limits}\"namespaces\""))
+        .replace(
+            "\"target\":\"https://example.com/\"",
+            "\"target\":\"https://example.com/\",\"table\":\"urn:file:away.names.json\"",
+        )
+}
+const TABLE: &str = r#"{"rows":[{"name":"a","target":"https://example.com/a"},{"name":"b","retired":"withdrawn"}]}"#;
+#[test]
+fn a_good_table_checks() {
+    let root = Root::new();
+    root.write("registry.json", &with_table(""));
+    root.write("core.ttl", "# vocabulary\n");
+    root.write("away.names.json", TABLE);
+    let output = root.check(&[]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+#[test]
+fn a_table_with_a_bad_row_names_the_namespace_the_table_and_the_row() {
+    let root = Root::new();
+    root.write("registry.json", &with_table(""));
+    root.write("core.ttl", "# vocabulary\n");
+    root.write(
+        "away.names.json",
+        r#"{"rows":[{"name":"a","target":"https://example.com/a"},{"name":"a","retired":"x"}]}"#,
+    );
+    refused(
+        root.check(&[]),
+        &[
+            "\"away\"",
+            "urn:file:away.names.json",
+            "row 2 (\"a\") repeats",
+        ],
+    );
+    root.write("away.names.json", "not json");
+    refused(
+        root.check(&[]),
+        &["\"away\"", "urn:file:away.names.json", "not JSON"],
+    );
+}
+#[test]
+fn a_missing_table_is_refused() {
+    let root = Root::new();
+    root.write("registry.json", &with_table(""));
+    root.write("core.ttl", "# vocabulary\n");
+    refused(
+        root.check(&[]),
+        &["\"away\"", "urn:file:away.names.json", "cannot be read"],
+    );
+}
+#[test]
+fn a_table_over_the_ceiling_is_refused() {
+    let root = Root::new();
+    root.write(
+        "registry.json",
+        &with_table("\"limits\":{\"max_table_bytes\":32},"),
+    );
+    root.write("core.ttl", "# vocabulary\n");
+    root.write("away.names.json", TABLE);
+    refused(
+        root.check(&[]),
+        &["\"away\"", "32-byte ceiling", "limits.max_table_bytes"],
+    );
+}
+#[test]
+fn every_loader_refusal_is_named_through_the_binary() {
+    for (rows, want) in [
+        (
+            r#"[{"name":"a","target":"https://e.example/"},{"name":"a","retired":"x"}]"#,
+            "row 2 (\"a\") repeats a name",
+        ),
+        (
+            r#"[{"name":"/a","target":"https://e.example/"}]"#,
+            "not a name in canonical form",
+        ),
+        (
+            r#"[{"name":"a b","target":"https://e.example/"}]"#,
+            "holds a space",
+        ),
+        (
+            r#"[{"name":"a","target":"not a url"}]"#,
+            "row 1 (\"a\") its target",
+        ),
+        (
+            r#"[{"name":"a","target":"https://e.example/","status":404}]"#,
+            "its status 404",
+        ),
+        (
+            r#"[{"name":"a","target":"https://e.example/","color":1}]"#,
+            "unknown key \"color\"",
+        ),
+        (r#"[{"name":"a","retired":" "}]"#, "retired with no reason"),
+        (
+            r#"[{"name":"a","retired":"x","retired":"y"}]"#,
+            "repeats the key \"retired\"",
+        ),
+    ] {
+        let root = Root::new();
+        root.write("registry.json", &with_table(""));
+        root.write("core.ttl", "# vocabulary\n");
+        root.write("away.names.json", &format!(r#"{{"rows":{rows}}}"#));
+        refused(
+            root.check(&[]),
+            &["\"away\"", "urn:file:away.names.json", want],
+        );
+    }
+}

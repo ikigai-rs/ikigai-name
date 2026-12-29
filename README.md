@@ -273,7 +273,9 @@ is a second thing to keep in step. The resolver reads whole documents into
 memory, so an unbounded one is the only way a single request can hurt the host;
 exceeding the ceiling is refused with an error naming the setting that would
 raise it. An answer as of a date is held to today's ceilings, not to the ones the
-file held on that date.
+file held on that date: a past document to today's `max_document_bytes` and a past
+table to today's `max_table_bytes`, in the document, `urn:name:resolve` and
+`urn:name:resolution` alike.
 
 ## Redirects: statuses and rewrite rules
 
@@ -419,6 +421,98 @@ ikigai -c 'source urn:name:resolve path=reports/2019/42'
 ikigai -c 'source urn:name:resolve path=reports/2019/42 as-of=2026-03-31'
 # reports	redirect	https://old.example/reports/2019/42	302	{year}/{id}
 ```
+
+### A table of names
+
+Rules reshape a URL scheme. A **table** says "this name points here", for a few names
+or for many thousands, each with its own target. A `redirect` namespace names its table
+by IRI, and the table is a document read through the kernel, as a hosted namespace's
+`source` is. The registry entry stays small, and changing one name rewrites only the
+table:
+
+```json
+{ "prefix": "id", "owner": "urn:cap:name:admin:id", "strategy": "redirect",
+  "names": "exact", "table": "urn:file:id.names.json" }
+```
+
+```json
+{"rows": [
+  {"name": "report", "target": "https://example.org/report.pdf"},
+  {"name": "old/page", "target": "https://example.org/page", "status": 307},
+  {"name": "gone", "retired": "withdrawn by its author"}
+]}
+```
+
+Each **row** is a `name` (the path below the prefix, in canonical form: no empty,
+`.` or `..` segment, no leading or trailing `/`, segments joined by `:` under an IRI
+prefix) and either a `target` with an optional `status` (one a rule may have; the
+namespace's own is the default) or `retired` with a reason, which answers **410**.
+
+A name is answered by an exact row first, then by the rules in order, then by the
+namespace's `target`. With **`"names": "exact"`** there is no target: a name with no
+row and no rule is a **404**, and the namespace may leave `target` out. Without it the
+namespace answers as before, falling back to its target. A namespace that stores a
+delegation head answers from that head before any row.
+
+A table is **refused whole**, naming the namespace, the table and the row, for: a
+repeated name; a name not in canonical form, or holding a space, a tab, a newline, a NUL
+or another control character (no plain request can ask for it); a target or status a
+rule would refuse, or 301 or 308 where the namespace pins a recovery key; an unknown or
+repeated key; a row with both or neither of `target` and `retired`; a retired row with
+no reason; more bytes than **`limits.max_table_bytes`** (default 16 MiB, left out of the
+file when it is the default); or a table that cannot be read at all. While it is
+refused, every name under that namespace answers **500** with only
+`name: the table <iri> of the namespace "id" is refused, so no name under it is answered
+until its owner fixes it`; every other namespace is served as before. The row and the
+reason are written to the server's log, one line when the refusal is first found: a bad
+table again only when its bytes change, and a table that cannot be read again only after
+it has been read in between. A table read as of a date is kept apart from the current
+one and is not logged, since the log speaks of what is served now; the one who asked is
+told. The owner reads the reason at the faces below. A missing table is a 500 too,
+never a 404 that would tell a client a retired name is simply not held.
+
+`--check` reads every table under `limits.max_table_bytes` and parses it, so a bad row,
+a garbage file, a missing file or an oversized table stops the check with the refusal
+naming the row.
+
+The owner reads the table, and nobody else does:
+
+| IRI | verb | what |
+|---|---|---|
+| `urn:name:namespace:prefix:{prefix}:name:{name}` | Source | one row, as JSON; needs the namespace's owner |
+| `urn:name:namespace:prefix:{prefix}:name` | Source | every row in the table's order, as a JSON list; needs the namespace's owner. For a refused table, the refusal with the row |
+
+There is no write face yet: edit the table's file. `urn:name:admin` keeps a table,
+whatever strategy an update names: an update to a namespace that names one must name
+it again (`table=<iri>`, for a redirect), or drop it with an empty `table=`, and the
+same holds for `names=exact` (drop it with `names=any`). An update that leaves either
+out is refused, writes nothing, and says how; so a change to `hosted`, `mirror` or
+`content` must send `table=` empty, and a name the table retired cannot redirect again
+after a later change back to `redirect`.
+
+The resolution says which row answered: `"row": "report"` in JSON, `name:row` in
+Turtle, and `row:report` in the line. In `seen/`, a row counts as a name resolved,
+per name as before; a retired row and a name `exact` does not hold count as a **miss**.
+
+**What a lookup costs.** A lookup is one hash probe and never scans the rows. The
+parsed table is kept per tenant, namespace and table IRI, under the content ID of the
+bytes it was parsed from, so only the first read after the table changes parses it.
+With `--cache-files` the kernel keeps that content ID
+(`urn:name:table-id:prefix:{prefix}`) until the registry or the table changes, so a
+lookup neither reads nor hashes the table. **Without `--cache-files`** (the default),
+every lookup reads the table's file and hashes its bytes to learn whether it changed,
+which costs in proportion to the table's size. Measured through the server (release
+build, x86_64, one request at a time, `cargo test --release --all-features --test
+name_table_http -- --ignored --nocapture measure`):
+
+| rows | uncached lookup | with `--cache-files` | a redirect with no table |
+|---|---|---|---|
+| 10,000 | 0.38 ms | 0.11 ms | 0.08–0.11 ms |
+| 100,000 | 1.51 ms | 0.11 ms | 0.09–0.11 ms |
+
+The first read parses the table: 18–30 ms at 10,000 rows and about 155 ms at 100,000.
+Use `--cache-files` for a large table (its change then reaches the server with the
+restart a deploy brings), or keep the table small.
 
 ## URN and tag names
 
@@ -1011,6 +1105,9 @@ new.
 | `urn:name:git-status:{prefix}` | Source | what those refreshes found, for the namespace's administrator |
 | `urn:name:claim` | Sink | claim a prefix nobody holds |
 | `urn:name:admin` | Sink · Delete | change how a namespace resolves · retire it |
+| `urn:name:namespace:prefix:{prefix}:name:{name}` | Source | one row of a redirect namespace's table of names, for its owner |
+| `urn:name:namespace:prefix:{prefix}:name` | Source | every row of that table, for its owner |
+| `urn:name:table-id:prefix:{prefix}` | Source | the content ID of that table, which a lookup reads instead of the table |
 
 Every read face takes its input by name or from piped `content` (`path` for
 `resolve` and `document`, `prefix` for `claim` and `admin`), so each is a
@@ -1068,7 +1165,7 @@ feature adds the secret store, an HTTP client and the validator, and nothing els
 | `--registry NAME` | `registry.json` | the registry file within `--root` |
 | `--report MONTH` | off | print stored counts for every configured tenant and namespace, then exit without listening or writing |
 | `--as TYPE` | `text/plain` | with `--report`, output `text/plain` or `text/turtle` |
-| `--check` | off | validate the registry and read every hosted or mirrored document under its size ceiling, then exit without listening or writing |
+| `--check` | off | validate the registry, read every hosted or mirrored document under its size ceiling, and read and parse every redirect's table of names under `limits.max_table_bytes`, then exit without listening or writing |
 | `--cache-files` | off | cache file reads; see [Cacheability](#cacheability) |
 | `--tenant HOST` | none | answer for `HOST` from `--root/HOST`, and refuse any host not named; repeatable. See [Tenants by host](#tenants-by-host) |
 | `--count-names` | off | count the distinct names each namespace resolves per month. See [Active names](#in-the-standalone-server) |

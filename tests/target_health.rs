@@ -596,3 +596,15 @@ async fn a_kernel_without_a_clock_never_substitutes_the_system_clock() {
     .unwrap();
     assert!(report["checked_at_unix_ms"].is_null());
 }
+
+/// An exact namespace may name no target (ledger #5412): `""` is not a target to check,
+/// and one with no rules has nothing to check, where it reported `""` unsupported.
+#[tokio::test]
+async fn an_exact_namespace_with_no_target_checks_no_empty_target() {
+    let (kernel, _) = mutable_kernel(json!({"namespaces": [{"prefix": "acme", "owner": OWNER,
+        "strategy": "redirect", "names": "exact", "table": "urn:example:names"}]}));
+    let report = issue(&kernel, Verb::Sink, CHECK, &Capability::root())
+        .await
+        .unwrap();
+    assert_eq!(report["targets"], json!([]), "{report}");
+}

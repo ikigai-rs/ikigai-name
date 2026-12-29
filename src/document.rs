@@ -28,7 +28,7 @@
 use crate::git;
 use crate::history::{as_of_arg, as_of_input, load_as_of, no_page_as_of, read_as_of, when};
 use crate::load;
-use crate::registry::{Redirection, Strategy};
+use crate::registry::{Redirected, Redirection, Strategy};
 use crate::resolution::{self, Answer, Face};
 use crate::stat::{self, Seen};
 use ikigai_core::{
@@ -192,13 +192,27 @@ fn negotiate<'a>(inv: &'a Invocation<'_>, seen: Option<Arc<Seen>>) -> InvokeFutu
             // The name did resolve, to the owner's node, whatever the face does
             // with the answer, so it counts.
             Strategy::Redirect { .. } => {
-                stat::note_redirect(seen, inv, at.as_ref(), found, &path);
+                let table =
+                    crate::table::read(inv, found, at.as_ref(), registry.limits.max_table_bytes)
+                        .await?;
+                stat::note_redirect(seen, inv, at.as_ref(), found, &path, table.as_deref());
+                let answered = match found.redirected(&path, table.as_deref()) {
+                    Some(Redirected::To(answered)) => Some(answered),
+                    // Retired or not held: answered, but not a name resolved.
+                    Some(Redirected::Retired { row, reason }) => {
+                        return Err(resolution::retired_row(&prefix, &row, &reason, at.as_ref()))
+                    }
+                    Some(Redirected::NotHeld) => {
+                        return Err(resolution::not_held(found, &path, at.as_ref()))
+                    }
+                    None => None,
+                };
                 if at.is_none() {
                     if let Some(seen) = seen {
                         seen.note(inv, &prefix, &path);
                     }
                 }
-                return redirect(&found.redirection(&path), &prefix);
+                return redirect(&answered, &prefix);
             }
             Strategy::Retired { reason } => {
                 return Err(Error::Gone(format!(

@@ -161,8 +161,17 @@ const REGISTRY_JSON: &str = r#"{"namespaces":[
   {"prefix":"acme","owner":"urn:cap:name:admin:acme","strategy":"redirect","target":"https://acme.example/ns"},
   {"prefix":"pinned","owner":"urn:cap:name:admin:pinned","strategy":"redirect","target":"https://pinned.example/",
    "recovery":"ed25519:ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c"},
+  {"prefix":"tabled","owner":"urn:cap:name:admin:tabled","strategy":"redirect","names":"exact",
+   "table":"urn:conformance:names"},
   {"prefix":"gitns","owner":"urn:cap:name:admin:gitns","strategy":"mirror","origin":"urn:name:git:gitns",
    "repository":{"url":"https://forge.example/acme/vocab","branch":"main","path":"core.ttl","shape":"urn:file:shapes.ttl"}}
+]}"#;
+
+/// The table of names `tabled` reads: a row, a row with its own status, a retired row.
+const NAMES_JSON: &str = r#"{"rows":[
+  {"name":"a","target":"https://tabled.example/a"},
+  {"name":"b/c/d","target":"https://tabled.example/d","status":301},
+  {"name":"old","retired":"withdrawn"}
 ]}"#;
 
 /// A log for `pinned`, signed by the key `[7; 32]` that REGISTRY_JSON pins.
@@ -542,6 +551,10 @@ fn world_with(threaded: bool, engine: bool) -> World {
             fixed("shapes", "text/turtle", VOCAB, &[]),
         )
         .bind(
+            Exact::new("urn:conformance:names"),
+            fixed("names", "application/json", NAMES_JSON, &[]),
+        )
+        .bind(
             Exact::new("urn:shacl:validate"),
             fixed(
                 "shacl-validate",
@@ -714,6 +727,20 @@ fn suite() -> Suite {
         )
         // A repository-backed namespace, and what it reads through.
         .fixture(Fixture::new(GIT_SOURCE, Verb::Source).binding("prefix", "gitns"))
+        // A table of names, read by its owner.
+        .fixture(
+            Fixture::new("table-row", Verb::Source)
+                .binding("prefix", "tabled")
+                .binding("name", "a")
+                .capability(Capability::scoped([admin_scope("tabled")])),
+        )
+        .fixture(
+            Fixture::new("table-rows", Verb::Source)
+                .binding("prefix", "tabled")
+                .capability(Capability::scoped([admin_scope("tabled")])),
+        )
+        // What a lookup reads instead of the table: its content ID.
+        .fixture(Fixture::new("table-id", Verb::Source).binding("prefix", "tabled"))
         .fixture(
             Fixture::new(GIT_STATUS, Verb::Source)
                 .binding("prefix", "gitns")
@@ -743,6 +770,7 @@ fn suite() -> Suite {
         )
         .pure("git-read")
         .pure("shapes")
+        .pure("names")
         .pure("shacl-validate")
         // The documentation stylesheet reads nothing: a pure function of `theme`
         // (ledger #2737), so cacheable under its own name with nothing to cut.
@@ -816,8 +844,8 @@ fn declared(suite: Suite) -> Suite {
 /// held to a weaker standard.
 fn assert_shape(report: &Report) {
     assert_eq!(
-        report.endpoints, 31,
-        "twenty-two module endpoints, nine fixtures: {report}"
+        report.endpoints, 35,
+        "twenty-five module endpoints, ten fixtures: {report}"
     );
     // registry, resolve, docs, style, document, doc, health, active/rule/miss counts, report, git-source,
     // git-status: one Source each; claim, flush and git-refresh: one Sink each; admin: Sink +
@@ -825,7 +853,8 @@ fn assert_shape(report: &Report) {
     // and validator a repository reads through: one each.
     // resolution, resolution-iri and delegate, and the client delegation reads through:
     // one Source each.
-    assert_eq!(report.actions, 35, "{report}");
+    // table-row, table-rows, table-id and the table they read: one Source each.
+    assert_eq!(report.actions, 39, "{report}");
     assert_eq!(
         report.checks.skipped().count(),
         0,
@@ -841,6 +870,7 @@ fn assert_shape(report: &Report) {
             DELEGATE,
             "git-read",
             HTTP_GET,
+            "names",
             "shacl-validate",
             "shapes",
             "sparql-select",
@@ -917,6 +947,9 @@ fn assert_unprobed_only_live_bodies(report: &Report) {
         MONTHLY_REPORT,
         REPORT,
         RULE_COUNT,
+        "table-id",
+        "table-row",
+        "table-rows",
     ]);
     expected.sort_unstable();
     assert_eq!(unprobed, expected, "{report}");
@@ -1250,7 +1283,7 @@ fn a_claim_overlapping_a_prefix_is_refused_typed() {
         assert!(denial.scopes().is_empty());
     }
     assert!(w.writes().is_empty(), "a refused claim writes nothing");
-    assert_eq!(w.stored().namespaces.len(), 4);
+    assert_eq!(w.stored().namespaces.len(), 5);
 
     // Claiming a parent of a held prefix would swallow it: refused the same way.
     let mut deeper = w.stored();
@@ -2021,8 +2054,8 @@ fn conforms_over_the_real_engine() {
     assert!(report.is_clean(), "{report}");
     assert_nothing_unprobed(&report);
     assert_eq!(
-        report.endpoints, 34,
-        "twenty-two, eight fixtures, four forms: {report}"
+        report.endpoints, 38,
+        "twenty-five, nine fixtures, four forms: {report}"
     );
 
     // The page is real: every term the vocabulary defines, none it does not.
@@ -2115,6 +2148,7 @@ fn the_manifold_states_the_contract() {
                 ("rules", false),
                 ("repository", false),
                 ("names", false),
+                ("table", false),
                 ("documents", false),
                 ("origin", false),
                 ("entries", false),
@@ -2137,6 +2171,7 @@ fn the_manifold_states_the_contract() {
                 ("rules", false),
                 ("repository", false),
                 ("names", false),
+                ("table", false),
                 ("documents", false),
                 ("origin", false),
                 ("entries", false),
