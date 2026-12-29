@@ -24,6 +24,7 @@
 //! /-/htmx        → urn:iki:ui:htmx     the vendored htmx it loads
 //! /{ns}          → urn:name:doc:{ns}
 //! /{ns}/{doc}    → urn:name:doc:{ns}/{doc}
+//! /{ns}/{a}/{b}… → urn:name:doc:{ns}/{a}/{b}…    to MAX_SEGMENTS segments
 //! ```
 //!
 //! The asset routes come first and begin with `-`, which no namespace can hold
@@ -688,6 +689,9 @@ fn spawn_flushes(kernel: Arc<Kernel>, capabilities: Vec<Capability>, every: Dura
     });
 }
 
+/// The most path segments a name is served at over HTTP; a longer path is a 404.
+const MAX_SEGMENTS: usize = 16;
+
 fn routes(with_git: bool) -> RouteTable {
     let route = |pattern: &str, iri: &str| Route {
         pattern: pattern.to_string(),
@@ -724,9 +728,13 @@ fn routes(with_git: bool) -> RouteTable {
     ));
     // Raw, so `/urn:urnid:acme:thing` reaches the document face as the IRI it is:
     // a strict variable refuses `:`. Every value is only a name the registry is asked
-    // about, and `%2F` decodes to the `/` the two-segment route would have joined.
-    table.push(route("/{+ns}/{+doc}", "urn:name:doc:{+ns}/{+doc}"));
-    table.push(route("/{+ns}", "urn:name:doc:{+ns}"));
+    // about, and `%2F` decodes to the `/` the longer routes would have joined. A route
+    // variable takes one segment, so there is a route per depth, each matching its own.
+    for depth in 1..=MAX_SEGMENTS {
+        let path: Vec<String> = (1..=depth).map(|n| format!("{{+s{n}}}")).collect();
+        let path = path.join("/");
+        table.push(route(&format!("/{path}"), &format!("urn:name:doc:{path}")));
+    }
     RouteTable::new(table)
 }
 
