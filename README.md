@@ -179,6 +179,85 @@ anything about any IRI. A file on urnid.org that declares an iriref.org term
 still says so in its Turtle. The documentation face refuses to present that term
 as urnid.org's, and hosted `names: "terms"` membership also checks the tenant.
 
+### Domains as data: adding one without a restart
+
+`--tenant HOST` is fine for three domains and not for thirty. With `--domains FILE`, the
+set of domains is data under `--root`, read through the kernel as `urn:name:domain`
+(every domain) and `urn:name:domain:name:{host}` (one record):
+
+```json
+{"domains": [
+  {"host": "iriref.org", "state": "live",    "since": "2026-12-01T09:00:00Z"},
+  {"host": "urnid.org",  "state": "waiting", "since": "2026-12-29"}
+]}
+```
+
+| State | Served | Certificate |
+|---|---|---|
+| `waiting` | no: an unknown host's 421 | no |
+| `live` | yes, from `--root/HOST`, as a `--tenant` host is | yes |
+| `suspended` | no: 421 | no |
+| `left` | no: 421 | no |
+
+**How a change is noticed.** The server reads the file every 2 seconds, uncached whatever
+`--cache-files` says, so a domain becomes live, or stops, in about 2 seconds, longer while
+large registries load, with no restart. Write the file whole and rename it into place. A
+set that does not parse, names a host twice or spells one with capitals or a port is
+refused whole, and the last set accepted stays. A server that starts with a refused set
+has none accepted: it starts, serves its `--tenant` hosts, answers 421 for every domain in
+the set, and says so in one line until the file is fixed. With `--cache-files`, a domain
+that comes back after a suspension, or whose `since` changed between two reads, starts
+from an empty cache, so files changed while it was away are read anew.
+
+`--domains` names a file under `--root`; `./domains.json`, an absolute path and a symlink
+all read the file they resolve to. A name the server cannot read (a space, say) is refused
+at startup with a sentence that says what to write.
+
+**What a live domain must have.** Its directory `--root/HOST`, resolving inside
+`--root`, sharing no files with another served host (an alias by symlink or a directory
+nested in another's counts as sharing) and not holding the domain set, and a registry that
+loads. A domain already served wins: every `--tenant` host and every served domain that
+stays live is kept before a new one is compared with them, whatever the names sort as.
+After a restart nothing is served yet, so the domain with the earliest `since` wins, then
+the host that sorts first. A live
+domain missing any of these is not served, is logged with the reason, and is tried again
+on the next read; every other domain keeps answering. Each request is held to its own
+domain's directory and authority, exactly as a `--tenant` host's is.
+
+**Certificate permission.** With `--ask-listen 127.0.0.1:9123`, a TLS proxy asks before
+getting a certificate: `GET /certificate?domain=HOST` answers 200 for a domain that is
+`live` and served, and 404, with the reason, for anything else, including a `--tenant`
+host, which keeps its own site block. It listens on a loopback address only (any other is
+refused at startup), never on the public listener, reads only what the server holds in
+memory, and answers in milliseconds. A live domain whose directory has gone answers no.
+In Caddy:
+
+```text
+{
+    on_demand_tls {
+        ask http://127.0.0.1:9123/certificate
+    }
+}
+https:// {
+    tls { on_demand }
+    reverse_proxy 127.0.0.1:8080
+}
+```
+
+`--tenant` hosts keep working beside a domain set and are always served. A host given both
+ways is served by `--tenant`, and the server says once that the set's entry is not used. With
+`--count-names` (and `--flush-every`), the flush reads the served domains on each tick, so
+a domain added while running is counted under its own directory's `seen/`; a domain that
+stops being served is flushed once just before, and only names it resolves between that
+flush and the swap (a few milliseconds) are lost. For now `--domains` does not combine
+with `--check`, `--report`, `--git`, `--history` or `--target-health-every`, which read
+each tenant once at startup; the server refuses to start rather than leave a new domain
+unread.
+
+**Redirects answer by the request's own host.** Whether a path is a redirect, which
+decides that `Accept` cannot make it a 406, is read from the registry of the host the
+request was sent to and no other, for a domain and a `--tenant` host alike.
+
 ### Two authorities, because an unclaimed prefix has no owner
 
 A prefix nobody holds cannot be gated by its own administrative capability, so

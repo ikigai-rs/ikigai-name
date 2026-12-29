@@ -64,6 +64,9 @@
 //!   binding, but declares it by value; [`bound_at_the_servers_template`] pins
 //!   the one ARGSPECS finding that draws, so the limit is in the printed record.
 //!
+//! The domain set's two faces (`ikigai_name::domain::space`, bound only with `--domains`)
+//! are walked on their own in [`the_domain_faces_conform`].
+//!
 //! No module namespace: the only Turtle face (`document`) serves the hosted
 //! document as stored, so its terms are the tenant's, not this module's (PENDING
 //! #27). No opt-out on the module; the fixture store's Sink is opted out with
@@ -2315,4 +2318,30 @@ fn the_manifold_states_the_contract() {
         strategy(ADMIN_IRI, Verb::Sink),
         ["hosted", "redirect", "mirror", "content"]
     );
+}
+
+/// `urn:name:domain` and `urn:name:domain:name:{host}`, which only a server started with
+/// `--domains` binds (ledger #5413), over a cacheable stand-in for the set.
+#[test]
+fn the_domain_faces_conform() {
+    let space = Arc::new(ikigai_name::domain::space().bind(
+        Exact::new(ikigai_name::domain::DOMAIN_SOURCE_IRI),
+        fixed(
+            "domain-source",
+            "application/json",
+            r#"{"domains":[{"host":"iriref.org","state":"live","since":"2026-12-29T20:00:00Z"}]}"#,
+            &[],
+        ),
+    ));
+    let kernel = Kernel::new(Arc::clone(&space) as Arc<dyn Space>);
+    let report = Suite::new()
+        .fixture(Fixture::new("domain", Verb::Source).binding("host", "iriref.org"))
+        .pure("domain-source")
+        // Read anew each time, so a change is noticed whatever `--cache-files` says.
+        .live("domains")
+        .live("domain")
+        .body_space(space)
+        .run_blocking(&kernel);
+    eprintln!("[domains]\n{report}");
+    assert!(report.is_clean(), "{report}");
 }

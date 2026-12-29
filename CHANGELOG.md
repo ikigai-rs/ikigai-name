@@ -2,6 +2,25 @@
 
 ## Unreleased (0.11.0)
 
+- **Domains as data** (ledger #5413): `--domains FILE` names a domain set under `--root`
+  (`urn:name:domain`, `urn:name:domain:name:{host}`; states `waiting`, `live`,
+  `suspended`, `left`, each with `since`). The server reads it every 2 seconds, uncached
+  even with `--cache-files`, and serves a `live` domain from `--root/HOST` without a
+  restart; a suspended one stops within the same 2 seconds. A live domain whose directory
+  is missing or shared, or whose registry is refused, is logged and not served, and the
+  other domains keep answering. `--ask-listen ADDR` answers a TLS proxy's certificate
+  question (`GET /certificate?domain=HOST`, Caddy's `on_demand_tls` `ask`) on a loopback
+  listener of its own: 200 for a live, served domain only. A server started with
+  `--tenant` flags only behaves as before. New library module `ikigai_name::domain`.
+  A domain already served wins a shared directory whatever the names sort as (after a
+  restart, the earliest `since`); a directory outside `--root` is refused. `--domains`
+  combines with `--count-names` and `--flush-every`. `urn:name:domain:name:{host}`
+  declares `host` as a binding. The `--domains` path is read by its canonical name.
+- Whether a path is a redirect (so `Accept` cannot make it a 406) is decided from the
+  request's own host's registry, for `--tenant` hosts too: one host's registry no longer
+  changes another's answers. This uses `EdgeConfig::around_fn`, so the server now needs
+  ikigai-web 0.8.2 (from 0.7.0); with it the server keeps a connection open for a client
+  that asks `Connection: keep-alive`.
 - **Breaking** (library): `Strategy::Redirect` gains `table` and `names`; `Redirection`
   gains `row`; `Limits` gains `max_table_bytes`; `Resolution` gains `row`; `ClaimError`
   gains `BadTable`. Code that builds or matches these exhaustively must name the new

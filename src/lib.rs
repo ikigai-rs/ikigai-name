@@ -65,6 +65,7 @@ pub mod delegation;
 pub mod delivery;
 pub mod docs;
 pub mod document;
+pub mod domain;
 pub mod git;
 pub mod health;
 pub mod history;
