@@ -132,6 +132,12 @@ name = "active_names_http"
 path = "tests/active_names_http.rs"
 required-features = ["server"]
 
+# Visits counted where the HTTP answer leaves (`--count-visits`), cached or not.
+[[test]]
+name = "visits_http"
+path = "tests/visits_http.rs"
+required-features = ["server"]
+
 # The history contract through the real binary, over `--history git`.
 [[test]]
 name = "history_http"
