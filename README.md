@@ -1106,7 +1106,7 @@ resource:
 /-/git/{ns}    → urn:name:git-refresh:{ns}   with --git: a signed POST and nothing else
 /-/resolution/iri/{iri} → urn:name:resolution:iri:{iri}
 /{ns}          → urn:name:doc:{ns}            a path, or a urn: or tag: IRI
-/{ns}/{doc}    → urn:name:doc:{ns}/{doc}
+/{ns}/{doc}    → urn:name:doc:{ns}/{doc}     and so on, to 16 segments
 ```
 
 The asset paths begin with `-`, which no namespace prefix can, so they never
@@ -1129,10 +1129,8 @@ task and limited to `seen/`, which no request can reach. `--git` adds another, l
 
 ## Known limitations
 
-- **The standalone server routes at most two path segments.** `/{ns}` and
-  `/{ns}/{doc}` are its document routes, so `GET /catalog/item/2019/42` is `404`
-  there, and a rule that matches more than one segment below a one-segment prefix
-  is reachable through `urn:name:document` and `urn:name:resolve` but not over HTTP.
+- **The standalone server serves names of at most 16 path segments.** A longer path is
+  `404` there. `urn:name:document` and `urn:name:resolve` have no such limit.
 
 ## 0.9.0 migration
 
