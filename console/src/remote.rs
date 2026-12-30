@@ -37,6 +37,9 @@ use crate::data::{CAP_ADDRESS, CAP_READ, CAP_WRITE};
 /// Who the history says made a change through this door, before the client's name.
 pub const PRINCIPAL: &str = "urn:name:console:client:";
 
+/// The name the local operator has in the history, which no client may take.
+pub const OPERATOR: &str = "operator";
+
 /// How long one connection may live before its caller's grants are read again.
 pub const MAX_AGE: Duration = Duration::from_secs(300);
 
@@ -69,11 +72,29 @@ pub fn read_clients(file: &Path) -> Result<Vec<(Client, String)>, String> {
         serde_json::from_slice(&text).map_err(|e| format!("{}: {e}", file.display()))?;
     let folder = file.parent().unwrap_or(Path::new("."));
     let fine = |c: char| c.is_ascii_alphanumeric() || "-._".contains(c);
-    let mut out = Vec::new();
+    let mut out: Vec<(Client, String)> = Vec::new();
+    // What each certificate is known by: its fingerprint, or its text when it does not parse.
+    let mut known: Vec<(String, String)> = Vec::new();
     for client in listed.clients {
         if client.name.is_empty() || !client.name.chars().all(fine) {
             return Err(format!(
                 "{}: the client name {:?} may hold letters, digits and - . _ only",
+                file.display(),
+                client.name
+            ));
+        }
+        // The history page shows the last part of who made a change, and the local operator's is
+        // `operator`: a caller of that name would read as the operator.
+        if client.name.eq_ignore_ascii_case(OPERATOR) {
+            return Err(format!(
+                "{}: no client may be named {:?}: the history would show it as the operator",
+                file.display(),
+                client.name
+            ));
+        }
+        if out.iter().any(|(c, _)| c.name == client.name) {
+            return Err(format!(
+                "{}: the client name {:?} is listed twice: the history could not tell them apart",
                 file.display(),
                 client.name
             ));
@@ -89,6 +110,18 @@ pub fn read_clients(file: &Path) -> Result<Vec<(Client, String)>, String> {
         }
         let at = folder.join(&client.certificate);
         let pem = std::fs::read_to_string(&at).map_err(|e| format!("{}: {e}", at.display()))?;
+        let key = ikigai_quic::fingerprint_of_pem(&pem).unwrap_or_else(|_| pem.trim().to_string());
+        if let Some((first, _)) = known.iter().find(|(_, k)| *k == key) {
+            return Err(format!(
+                "{}: {:?} and {:?} have the same certificate, {}: a change by either would be \
+                 blamed on the first",
+                file.display(),
+                first,
+                client.name,
+                client.certificate.display()
+            ));
+        }
+        known.push((client.name.clone(), key));
         out.push((client, pem));
     }
     Ok(out)
@@ -246,6 +279,74 @@ mod tests {
         let at = now();
         assert_eq!(at.len(), 20, "{at}");
         assert!(at.starts_with("20") && at.ends_with('Z'), "{at}");
+    }
+
+    /// A clients file in a folder of its own, with a certificate for each of `pems`.
+    fn clients_file(tag: &str, pems: &[(&str, &str)], json: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "ikigai-name-console-clients-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, pem) in pems {
+            std::fs::write(dir.join(name), pem).unwrap();
+        }
+        let file = dir.join("clients.json");
+        std::fs::write(&file, json).unwrap();
+        file
+    }
+
+    #[test]
+    fn two_clients_of_one_name_are_refused_by_name() {
+        let (ann, bob) = (ikigai_quic::generate(), ikigai_quic::generate());
+        let file = clients_file(
+            "name",
+            &[("a.pem", &ann.cert_pem), ("b.pem", &bob.cert_pem)],
+            r#"{"clients": [
+              {"name": "ann", "certificate": "a.pem", "read": ["a.example.org"]},
+              {"name": "ann", "certificate": "b.pem", "read": ["b.example.org"]}]}"#,
+        );
+        let refused = read_clients(&file).unwrap_err();
+        assert!(refused.contains("\"ann\" is listed twice"), "{refused}");
+    }
+
+    #[test]
+    fn two_clients_of_one_certificate_are_refused_by_name() {
+        let ann = ikigai_quic::generate();
+        // The same certificate in two files: matched by what it is, not where it is.
+        let file = clients_file(
+            "certificate",
+            &[("a.pem", &ann.cert_pem), ("copy.pem", &ann.cert_pem)],
+            r#"{"clients": [
+              {"name": "ann", "certificate": "a.pem", "read": ["a.example.org"]},
+              {"name": "bob", "certificate": "copy.pem", "read": ["b.example.org"]}]}"#,
+        );
+        let refused = read_clients(&file).unwrap_err();
+        assert!(
+            refused.contains("\"ann\" and \"bob\" have the same certificate, copy.pem"),
+            "{refused}"
+        );
+    }
+
+    #[test]
+    fn no_client_is_named_operator() {
+        let ann = ikigai_quic::generate();
+        for name in ["operator", "Operator"] {
+            let file = clients_file(
+                &format!("operator-{name}"),
+                &[("a.pem", &ann.cert_pem)],
+                &format!(r#"{{"clients": [{{"name": "{name}", "certificate": "a.pem"}}]}}"#),
+            );
+            let refused = read_clients(&file).unwrap_err();
+            assert!(refused.contains("named"), "{name}: {refused}");
+        }
+        let file = clients_file(
+            "operator-fine",
+            &[("a.pem", &ann.cert_pem)],
+            r#"{"clients": [{"name": "operators", "certificate": "a.pem"}]}"#,
+        );
+        assert_eq!(read_clients(&file).unwrap().len(), 1);
     }
 
     #[test]

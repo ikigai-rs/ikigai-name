@@ -174,7 +174,9 @@ owner only; a caller pins `cert.pem`. The operator lists each caller:
 ```
 
 - `certificate` is the caller's PEM, relative to the clients file. It is matched by the SHA-256
-  of its DER, so two callers never share a name by chance.
+  of its DER. A name or a certificate listed twice is refused, naming it, so the history never
+  blames one caller for another's change; so is the name `operator`, which the history page
+  would show as the operator at this machine.
 - `read` and `write` are domains, one by one. Changing a domain needs reading it, so `write`
   gives both. There is no "all domains", and a caller over QUIC never adds a domain or says that
   the resolver serves one: those stay with the operator at this machine.
