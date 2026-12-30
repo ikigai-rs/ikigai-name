@@ -2257,3 +2257,109 @@ fn a_save_that_fails_before_any_rename_corrects_the_history_before_it_deletes() 
     assert!(changes.is_empty(), "{changes:?}");
     assert!(left_behind(&dir).is_empty(), "{:?}", left_behind(&dir));
 }
+
+/// A request that changes a row and an entry, killed just before its first rename: the request
+/// is recorded, both files prepared, and `saving.json` written. Answers the table's path.
+fn killed_before_the_first_rename(dir: &Dir) -> PathBuf {
+    let (store, _, table) = tabled(dir);
+    ikigai_name_console::store::before_rename(0, || panic!("killed"));
+    let both = [
+        point("id/ann", "https://example.org/new"),
+        point("doc/a", "https://example.org/b"),
+    ];
+    let killed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        store.commit(HOST, &both, AT, "t")
+    }));
+    assert!(killed.is_err());
+    table
+}
+
+#[test]
+fn the_number_of_saving_json_is_checked() {
+    let dir = dir();
+    let table = killed_before_the_first_rename(&dir);
+    let manifest = dir.0.join("console").join(HOST).join("saving.json");
+    let mut saving: Value = serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+    assert_eq!(saving["id"], 2, "{saving}");
+    assert_eq!(saving["host"], HOST, "{saving}");
+    // A list of another request, here one claiming that the table was renamed and the registry
+    // edited: it is not believed, and nothing is said to be unsaved from it.
+    saving["id"] = json!(1);
+    std::fs::write(&manifest, saving.to_string()).unwrap();
+    let (store, _) = over(&dir);
+    let changes = store.changes(HOST).unwrap();
+    let names: Vec<&str> = changes.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["id/ann", "doc/a"], "{changes:?}");
+    assert!(changes.iter().all(|c| c.unsaved.is_empty()), "{changes:?}");
+    // Nothing was edited, so the request is finished.
+    assert_eq!(table_rows(&table)[0]["target"], "https://example.org/new");
+    assert!(left_behind(&dir).is_empty(), "{:?}", left_behind(&dir));
+}
+
+#[test]
+fn a_damaged_saving_json_after_a_crash_and_a_hand_edit_says_what_is_not_known() {
+    let cases: [(&str, fn(&std::path::Path, &[u8])); 6] = [
+        ("cut short", |p, b| {
+            std::fs::write(p, &b[..b.len() / 2]).unwrap()
+        }),
+        ("empty", |p, _| std::fs::write(p, "").unwrap()),
+        ("not JSON", |p, _| std::fs::write(p, "saving\n").unwrap()),
+        ("another domain's", |p, b| {
+            let mut v: Value = serde_json::from_slice(b).unwrap();
+            v["host"] = json!(OTHER);
+            std::fs::write(p, v.to_string()).unwrap();
+        }),
+        ("another number", |p, b| {
+            let mut v: Value = serde_json::from_slice(b).unwrap();
+            v["id"] = json!(7);
+            std::fs::write(p, v.to_string()).unwrap();
+        }),
+        ("a folder", |p, _| {
+            std::fs::remove_file(p).unwrap();
+            std::fs::create_dir_all(p.join("inside")).unwrap();
+        }),
+    ];
+    for (case, damage) in cases {
+        let dir = dir();
+        let table = killed_before_the_first_rename(&dir);
+        let registry = dir.0.join("domain").join(HOST).join("registry.json");
+        let manifest = dir.0.join("console").join(HOST).join("saving.json");
+        let bytes = std::fs::read(&manifest).unwrap();
+        damage(&manifest, &bytes);
+        let hand = std::fs::read_to_string(&registry)
+            .unwrap()
+            .replace("example.org/a", "example.org/hand");
+        std::fs::write(&registry, &hand).unwrap();
+        let (store, _) = over(&dir);
+        // The record is kept, never cut as if nothing had been renamed; the edit stands; the
+        // table, which still held what the request read, is finished.
+        let changes = store.changes(HOST).unwrap();
+        assert_eq!(changes.len(), 2, "{case}: {changes:?}");
+        assert_eq!(std::fs::read_to_string(&registry).unwrap(), hand, "{case}");
+        assert_eq!(
+            table_rows(&table)[0]["target"],
+            "https://example.org/new",
+            "{case}"
+        );
+        assert!(
+            left_behind(&dir).is_empty(),
+            "{case}: {:?}",
+            left_behind(&dir)
+        );
+        // The damaged list is kept aside, and later writes are not refused for it.
+        assert!(manifest.with_extension("json.damaged").exists(), "{case}");
+        store
+            .commit(
+                HOST,
+                &[point("id/ann", "https://example.org/later")],
+                AT,
+                "t",
+            )
+            .unwrap_or_else(|e| panic!("{case}: {e}"));
+        assert!(
+            left_behind(&dir).is_empty(),
+            "{case}: {:?}",
+            left_behind(&dir)
+        );
+    }
+}

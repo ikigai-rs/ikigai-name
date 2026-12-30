@@ -134,6 +134,9 @@ pub struct Change {
 struct Saving {
     /// The last change of the request.
     id: u64,
+    /// The domain. Empty in the older form.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    host: String,
     /// Each file it writes, relative to the domain's folder (`registry.json` for the registry,
     /// wherever it leads), and the names whose change is in it. An older console wrote full
     /// paths, which are read as they are.
@@ -1469,10 +1472,69 @@ impl Store {
             .into_iter()
             .partition(|(_, _, id, _)| last > 0 && id.parse() == Ok(last));
         let manifest = self.state_path(host, SAVING);
-        let saving = fs::read(&manifest)
-            .ok()
-            .and_then(|b| serde_json::from_slice::<Saving>(&b).ok())
-            .filter(|s| last > 0 && s.id == last);
+        // A list that is not whole, not this domain's or not of the last request in the history
+        // says nothing about which files were renamed: that is not known, and is said so.
+        let saving = match fs::symlink_metadata(&manifest) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                return self.unknown(
+                    host,
+                    &manifest,
+                    &format!("cannot be read ({})", e.kind()),
+                    ours,
+                    stale,
+                )
+            }
+            Ok(m) if !m.is_file() => {
+                return self.unknown(host, &manifest, "is not a file", ours, stale)
+            }
+            Ok(_) => match fs::read(&manifest).map(|b| serde_json::from_slice::<Saving>(&b)) {
+                Err(e) => {
+                    return self.unknown(
+                        host,
+                        &manifest,
+                        &format!("cannot be read ({})", e.kind()),
+                        ours,
+                        stale,
+                    )
+                }
+                Ok(Err(_)) => {
+                    return self.unknown(
+                        host,
+                        &manifest,
+                        "is not a whole list of files this console wrote",
+                        ours,
+                        stale,
+                    )
+                }
+                Ok(Ok(s)) if !s.host.is_empty() && s.host != host => {
+                    return self.unknown(
+                        host,
+                        &manifest,
+                        &format!("is the list of {}", s.host),
+                        ours,
+                        stale,
+                    )
+                }
+                Ok(Ok(s)) if !s.digests.is_empty() && s.digests.len() != s.files.len() => {
+                    return self.unknown(
+                        host,
+                        &manifest,
+                        "is not a whole list of files this console wrote",
+                        ours,
+                        stale,
+                    )
+                }
+                // Written for a request whose record was never finished, or was taken back:
+                // nothing of it was renamed.
+                Ok(Ok(s)) if s.id > last && ours.is_empty() => None,
+                Ok(Ok(s)) if s.id != last => {
+                    let why = format!("is of change {}, and the history's last is {last}", s.id);
+                    return self.unknown(host, &manifest, &why, ours, stale);
+                }
+                Ok(Ok(s)) => Some(s),
+            },
+        };
         let now = |path: &Path| fs::read(path).map(|b| digest_of(&b)).unwrap_or_default();
         let request = || -> Vec<Change> {
             past.changes
@@ -1484,7 +1546,7 @@ impl Store {
         // Written with each file's digests: each listed file is decided from them alone, never
         // from what the registry names today, and the history is corrected before any prepared
         // file is deleted.
-        if let Some(saving) = saving.as_ref().filter(|s| s.digests.len() == s.files.len()) {
+        if let Some(saving) = saving.as_ref().filter(|s| !s.digests.is_empty()) {
             let mut done: Vec<PathBuf> = Vec::new();
             for ((rel, _), (before, after)) in saving.files.iter().zip(&saving.digests) {
                 let into = self.located(host, rel);
@@ -1572,6 +1634,60 @@ impl Store {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(io(&manifest, e)),
             _ => Ok(()),
         }
+    }
+
+    /// After a crash, with a `saving.json` that says nothing true: the record of the last request
+    /// is kept as it is, each of its files that still holds what the request read is finished, a
+    /// file edited by hand keeps the edit, and what is not known is said. The list is kept aside
+    /// as `saving.json.damaged`, out of the way of the next write.
+    fn unknown(
+        &self,
+        host: &str,
+        manifest: &Path,
+        why: &str,
+        ours: Vec<(PathBuf, PathBuf, String, String)>,
+        stale: Vec<(PathBuf, PathBuf, String, String)>,
+    ) -> Result<(), Error> {
+        let mut ours = ours;
+        let registry = self.registry_file(host)?;
+        ours.sort_by_key(|(_, into, _, _)| *into == registry);
+        let mut kept = Vec::new();
+        for (next, into, _, over) in &ours {
+            let held = fs::read(into).map(|b| digest_of(&b)).unwrap_or_default();
+            if held == *over && rename_file(next, into, usize::MAX).is_ok() {
+                let _ = sync_dir(into.parent().unwrap_or(Path::new(".")));
+            } else {
+                kept.push(
+                    into.file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned(),
+                );
+                let _ = fs::remove_file(next);
+            }
+        }
+        for (next, ..) in &stale {
+            let _ = fs::remove_file(next);
+        }
+        let aside = manifest.with_extension("json.damaged");
+        if fs::rename(manifest, &aside).is_err() {
+            let _ = fs::remove_dir(manifest);
+        }
+        let last = self.past(host)?.last_id();
+        let edited = if kept.is_empty() {
+            String::new()
+        } else {
+            format!(
+                ", and {} kept an edit made by hand, so what the request wrote there is not saved",
+                kept.join(", ")
+            )
+        };
+        eprintln!(
+            "ikigai-name-console: {host}: {SAVING} {why}, so which files of change {last} were \
+             renamed before the console stopped is not known. Its record is kept as it was{edited}. \
+             Look at the names of change {last}; the list is kept as {SAVING}.damaged"
+        );
+        Ok(())
     }
 
     /// Keep the record of the changes of a request whose file was renamed, numbered on from
@@ -2165,6 +2281,7 @@ impl Store {
         // Which file holds each change, for a rename that fails part way.
         let mut saving = Saving {
             id: last,
+            host: host.to_string(),
             files: Vec::new(),
             digests: Vec::new(),
         };
