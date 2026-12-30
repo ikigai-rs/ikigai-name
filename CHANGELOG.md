@@ -22,8 +22,10 @@
   console says that which files were renamed is not known. Later writes are not refused for it.
 - A save that fails before any rename takes its record out of the history before it deletes its
   prepared files, so a kill between the two never leaves a record of a change that never
-  happened. Recovery deletes only the prepared files its request names, and leaves any other
-  alone.
+  happened. A save that fails part way does the same. Recovery deletes only the prepared files its
+  request names, and leaves any other alone.
+- A file edited by hand after a crash, when its own rename had already happened, keeps the record
+  of what the request changed in it: the names in it were answering with the new target.
 - `Exists` on a row of a table is answered as a read; only writes are refused.
 - **Going back to an older console:** first let this one finish an interrupted save (start it
   once, and see that `console/{host}/saving.json` is gone). An older console does not read the

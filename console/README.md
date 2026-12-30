@@ -111,8 +111,10 @@ new version, as an edit of the registry does. The history keeps `unsaved` once, 
 last change; the API gives it on every change of the request, and the history and change pages
 say which names were not changed.
 
-A save that fails before any rename takes its record out of the history first and deletes its
-prepared files second. Recovery deletes only the prepared files its request names. A
+A save that fails, before any rename or part way, corrects the history first and deletes its
+prepared files second. So a prepared file that is gone means its file was renamed: a file edited
+by hand after that keeps the record of what the request changed in it. Recovery deletes only the
+prepared files its request names. A
 `saving.json` that is cut short, empty, not JSON, another domain's, of another change or a folder
 says nothing true: at the start it is set aside as `saving.json.damaged`, the last request's
 record is kept as it is, each file that still holds what the request read is finished, an edit by

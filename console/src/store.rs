@@ -160,6 +160,8 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
     static AFTER_UNPREPARE: std::cell::RefCell<Option<Hook>> =
         const { std::cell::RefCell::new(None) };
+    static BEFORE_UNPREPARE: std::cell::RefCell<Option<Hook>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 type HookCell = std::thread::LocalKey<std::cell::RefCell<Option<Hook>>>;
@@ -175,6 +177,13 @@ fn run_hook(cell: &'static HookCell) {
 #[doc(hidden)]
 pub fn after_unprepare(then: impl FnOnce() + 'static) {
     AFTER_UNPREPARE.with(|b| *b.borrow_mut() = Some(Box::new(then)));
+}
+
+/// For tests: `then` runs once in the next save on this thread that fails part way, once the
+/// history is corrected and before the prepared files it did not rename are deleted.
+#[doc(hidden)]
+pub fn before_unprepare(then: impl FnOnce() + 'static) {
+    BEFORE_UNPREPARE.with(|b| *b.borrow_mut() = Some(Box::new(then)));
 }
 
 /// For tests: `then` runs once in the next save on this thread, just before the `n`th file is
@@ -1557,9 +1566,9 @@ impl Store {
                 .cloned()
                 .collect()
         };
-        // Written with each file's digests: each listed file is decided from them alone, never
-        // from what the registry names today, and the history is corrected before any prepared
-        // file is deleted.
+        // Written with each file's digests: each listed file is decided from them and from whether
+        // its prepared copy is still there, never from what the registry names today, and the
+        // history is corrected before any prepared file is deleted.
         if let Some(saving) = saving.as_ref().filter(|s| !s.digests.is_empty()) {
             let mut done: Vec<PathBuf> = Vec::new();
             // The prepared files this request names; any other is left alone.
@@ -1584,6 +1593,12 @@ impl Store {
                         let _ = sync_dir(into.parent().unwrap_or(Path::new(".")));
                         done.push(into);
                     }
+                } else if !held.is_empty() && matches!(next.try_exists(), Ok(false)) {
+                    // Neither: edited by hand. Its prepared copy is gone, and a copy is deleted
+                    // only once the history is right, so the save had renamed it and the edit
+                    // came after: the change happened, and keeps its record. Known only where
+                    // both can be looked at: a folder that cannot be read says nothing.
+                    done.push(into);
                 }
             }
             if done.len() < saving.files.len() {
@@ -2460,13 +2475,16 @@ impl Store {
                     return Err((e, false));
                 }
                 // Part way: what was renamed has happened and keeps its record, and the rest
-                // did not, which the record says.
-                for (_, _, next, ..) in &files[n..] {
-                    let _ = fs::remove_file(next);
-                }
-                run_hook(&AFTER_UNPREPARE);
+                // did not, which the record says. The history first: a prepared copy that is
+                // gone is how recovery knows its file was renamed. If the history cannot be
+                // corrected, all of it stays for the next start.
                 let settled = self.settle(host, book.past.good, made, saving, &done);
+                run_hook(&BEFORE_UNPREPARE);
                 if settled.is_ok() {
+                    for (_, _, next, ..) in &files[n..] {
+                        let _ = fs::remove_file(next);
+                    }
+                    run_hook(&AFTER_UNPREPARE);
                     let _ = fs::remove_file(&manifest);
                 }
                 let lost: Vec<&str> = saving

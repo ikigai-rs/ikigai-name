@@ -2476,6 +2476,71 @@ fn recovery_a_kill_after_an_edited_files_prepared_copy_is_deleted() {
 }
 
 #[test]
+fn recovery_a_file_edited_by_hand_after_its_own_rename_keeps_its_record() {
+    let dir = dir();
+    let (store, _, table) = tabled(&dir);
+    // The table is renamed and the console is killed before the registry's rename; then the
+    // table, which already answers with the new target, is edited by hand.
+    ikigai_name_console::store::before_rename(1, || panic!("killed"));
+    let both = [
+        point("id/ann", "https://example.org/new"),
+        point("doc/a", "https://example.org/b"),
+    ];
+    let killed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        store.commit(HOST, &both, AT, "t")
+    }));
+    assert!(killed.is_err());
+    drop(store);
+    let mut value: Value = serde_json::from_slice(&std::fs::read(&table).unwrap()).unwrap();
+    value["rows"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"name": "hand", "target": "https://example.org/hand"}));
+    let hand = value.to_string();
+    std::fs::write(&table, &hand).unwrap();
+    let (store, _) = over(&dir);
+    // The edit stands, id/ann did change and keeps its record, and doc/a is finished.
+    assert_eq!(std::fs::read_to_string(&table).unwrap(), hand);
+    let changes = store.changes(HOST).unwrap();
+    let names: Vec<&str> = changes.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["id/ann", "doc/a"], "{changes:?}");
+    assert!(changes.iter().all(|c| c.unsaved.is_empty()), "{changes:?}");
+    assert!(left_behind(&dir).is_empty(), "{:?}", left_behind(&dir));
+}
+
+#[test]
+fn a_save_that_fails_part_way_corrects_the_history_before_it_deletes() {
+    let dir = dir();
+    let (store, _, table) = tabled(&dir);
+    let registry = dir.0.join("domain").join(HOST).join("registry.json");
+    let old_registry = std::fs::read(&registry).unwrap();
+    // The registry's rename fails after the table's, and the console is killed while the
+    // registry's prepared copy is still there: the history must already be right.
+    ikigai_name_console::store::fail_rename_at(Some(1));
+    ikigai_name_console::store::before_unprepare(|| panic!("killed"));
+    let both = [
+        point("id/ann", "https://example.org/new"),
+        point("doc/a", "https://example.org/b"),
+    ];
+    let killed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        store.commit(HOST, &both, AT, "t")
+    }));
+    assert!(killed.is_err());
+    drop(store);
+    let log = dir.0.join("console").join(HOST).join("change.jsonl");
+    assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 1);
+    assert!(!left_behind(&dir).is_empty());
+    let (store, _) = over(&dir);
+    assert_eq!(table_rows(&table)[0]["target"], "https://example.org/new");
+    assert_eq!(std::fs::read(&registry).unwrap(), old_registry);
+    let changes = store.changes(HOST).unwrap();
+    let names: Vec<&str> = changes.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["id/ann"], "{changes:?}");
+    assert_eq!(changes[0].unsaved, ["doc/a"]);
+    assert!(left_behind(&dir).is_empty(), "{:?}", left_behind(&dir));
+}
+
+#[test]
 fn recovery_a_domain_folder_reached_through_a_link() {
     let dir = dir();
     // The domain's folder is a link to a folder elsewhere.
