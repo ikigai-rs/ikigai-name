@@ -2232,3 +2232,28 @@ fn a_table_outside_the_folder_is_never_read_or_written() {
         .is_err());
     assert_eq!(std::fs::read_to_string(&outside).unwrap(), rows);
 }
+
+#[test]
+fn a_save_that_fails_before_any_rename_corrects_the_history_before_it_deletes() {
+    let dir = dir();
+    let (store, _, table) = tabled(&dir);
+    let old_table = std::fs::read(&table).unwrap();
+    // The first rename fails, and the console is killed just after the prepared files are
+    // deleted: the history must already be back where it was.
+    ikigai_name_console::store::fail_rename_at(Some(0));
+    ikigai_name_console::store::after_unprepare(|| panic!("killed"));
+    let both = [
+        point("id/ann", "https://example.org/new"),
+        point("doc/a", "https://example.org/b"),
+    ];
+    let killed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        store.commit(HOST, &both, AT, "t")
+    }));
+    assert!(killed.is_err());
+    drop(store);
+    let (store, _) = over(&dir);
+    assert_eq!(std::fs::read(&table).unwrap(), old_table);
+    let changes = store.changes(HOST).unwrap();
+    assert!(changes.is_empty(), "{changes:?}");
+    assert!(left_behind(&dir).is_empty(), "{:?}", left_behind(&dir));
+}

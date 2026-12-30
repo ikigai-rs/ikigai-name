@@ -153,6 +153,23 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
     static BEFORE_RENAME: std::cell::RefCell<Option<(usize, Hook)>> =
         const { std::cell::RefCell::new(None) };
+    static AFTER_UNPREPARE: std::cell::RefCell<Option<Hook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+type HookCell = std::thread::LocalKey<std::cell::RefCell<Option<Hook>>>;
+
+fn run_hook(cell: &'static HookCell) {
+    if let Some(then) = cell.with(|b| b.borrow_mut().take()) {
+        then();
+    }
+}
+
+/// For tests: `then` runs once in the next save on this thread that fails before any rename,
+/// just after its prepared files are deleted, as a kill then.
+#[doc(hidden)]
+pub fn after_unprepare(then: impl FnOnce() + 'static) {
+    AFTER_UNPREPARE.with(|b| *b.borrow_mut() = Some(Box::new(then)));
 }
 
 /// For tests: `then` runs once in the next save on this thread, just before the `n`th file is
@@ -2191,13 +2208,18 @@ impl Store {
             Ok(()) => Ok(()),
         };
         if saved.is_err() {
-            let _ = fs::remove_file(self.state_path(host, SAVING));
-            // Back to where it was. If even that fails, the next start decides by the same rules.
+            // Back to where it was: the history first, so a kill at any point leaves no record
+            // of a change that never happened. While the history still holds the request,
+            // `saving.json` stays, and the next start settles it from the files themselves.
+            let cut = self.cut(host, book.past.good);
             let _ = fs::remove_file(&next);
             for (_, _, next) in &tables {
                 let _ = fs::remove_file(next);
             }
-            let _ = self.cut(host, book.past.good);
+            run_hook(&AFTER_UNPREPARE);
+            if cut.is_ok() {
+                let _ = fs::remove_file(self.state_path(host, SAVING));
+            }
         }
         saved?;
         // It has happened: at worst the next read checks the registry again.
