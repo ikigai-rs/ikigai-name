@@ -2298,7 +2298,8 @@ fn the_number_of_saving_json_is_checked() {
 
 #[test]
 fn a_damaged_saving_json_after_a_crash_and_a_hand_edit_says_what_is_not_known() {
-    let cases: [(&str, fn(&std::path::Path, &[u8])); 6] = [
+    type Damage = fn(&std::path::Path, &[u8]);
+    let cases: [(&str, Damage); 6] = [
         ("cut short", |p, b| {
             std::fs::write(p, &b[..b.len() / 2]).unwrap()
         }),
