@@ -2,6 +2,18 @@
 
 ## Unreleased (0.11.0)
 
+- **The console takes callers on other machines** (ledger #5415): `--quic ADDR --clients FILE`
+  opens a QUIC door where each caller is known by its pinned client certificate and holds the
+  domains its entry lists, to read or to change, one by one. A domain it does not hold answers
+  404, as one nobody added; it never adds a domain or makes one live. The history names it
+  `urn:name:console:client:{name}`, at the console's own time. The clients file is read at every
+  connection, and a connection lives five minutes at most.
+- The resolver and the console as two system users: unit files in `console/deploy/`, a README
+  table of what each may write, and a threat model.
+- A test takes the console's routes from the code (and its screens from `screen::SCREENS`) and
+  proves one domain's caller can neither read nor change another's on any of them; another runs
+  the console beside the real resolver and sees a change made over HTTP and over QUIC answered.
+
 - **The console changes names that are rows of a table** (ledger #5414): a name below a
   redirect entry with a `urn:file:` table is read, changed, tried, retired and undone
   through the same addresses and history as a name that is an entry of its own. A changed table

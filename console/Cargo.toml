@@ -7,6 +7,11 @@ license = "MIT OR Apache-2.0"
 description = "Pages and an API for the owner of a domain of persistent names: point a name, retire it, see what a change would do, and undo it."
 publish = false
 
+[features]
+# The test that runs the console beside the real resolver needs the resolver's binary, which
+# cargo builds into the same folder when the workspace is built with every feature.
+resolver = ["ikigai-name/server"]
+
 [lib]
 name = "ikigai_name_console"
 

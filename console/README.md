@@ -261,7 +261,7 @@ two for the domains listed beside it, and the last.
 ## Not here yet
 
 Sign-in and roles, proof that a domain is yours beyond its DNS address, signed requests from
-programs, counts of use, removing a domain, and changing a resolver's domains without a restart.
+programs over HTTP (a program on another machine has the QUIC door), counts of use, removing a domain, and changing a resolver's domains without a restart.
 A change to a domain of some thousands of names is slow, because the whole registry is checked.
 `?description` gives a write as POST where the address takes PUT, and does not list the 409.
 

@@ -17,7 +17,10 @@ report a barrier. It is not a conformance claim.
   setup, and the error page.
 - **Refusals**: a form refused at its trial comes back filled in, with the reason at the field and
   above the form.
-- **Terminal text**: the start line, the usage, and why it did not start.
+- **Terminal text**: the start line, the usage, and why it did not start. With `--quic`, a second
+  start line names the QUIC address and the door's certificate fingerprint, and each caller the
+  door refuses gets one line on standard error that says why (`the certificate … is not in
+  clients.json`), in words, with no color and no symbol carrying meaning.
 
 ## The rules
 

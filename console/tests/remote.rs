@@ -16,6 +16,8 @@ struct Running {
     child: Child,
     dir: PathBuf,
     quic: std::net::SocketAddr,
+    #[cfg_attr(not(feature = "resolver"), allow(dead_code))]
+    http: std::net::SocketAddr,
 }
 impl Drop for Running {
     fn drop(&mut self) {
@@ -69,17 +71,33 @@ fn start(tag: &str) -> (Running, ikigai_quic::Identity, ikigai_quic::Identity) {
         .spawn()
         .unwrap();
     let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
-    let quic = loop {
+    let (mut quic, mut http) = (None, None);
+    while http.is_none() {
         let line = lines
             .next()
             .expect("the console said where it listens")
             .unwrap();
+        let at = |rest: &str| -> std::net::SocketAddr {
+            rest.split(['/', ' ']).next().unwrap().parse().unwrap()
+        };
         if let Some(rest) = line.strip_prefix("ikigai-name-console: quic://") {
-            break rest.split_whitespace().next().unwrap().parse().unwrap();
+            quic = Some(at(rest));
+        } else if let Some(rest) = line.strip_prefix("ikigai-name-console: http://") {
+            http = Some(at(rest));
         }
-    };
+    }
+    let (quic, http) = (quic.unwrap(), http.unwrap());
     std::thread::spawn(move || lines.for_each(drop));
-    (Running { child, dir, quic }, ann, bob)
+    (
+        Running {
+            child,
+            dir,
+            quic,
+            http,
+        },
+        ann,
+        bob,
+    )
 }
 
 fn connect(running: &Running, who: &ikigai_quic::Identity) -> ikigai_quic::QuicResolver {
@@ -174,4 +192,121 @@ fn a_certificate_nobody_listed_is_refused() {
         .map_err(std::io::Error::other)
     });
     assert!(refused.is_err());
+}
+
+/// Both real programs: a change made through the console, over HTTP and over QUIC, is what the
+/// resolver answers, with nothing between them but the folder.
+#[cfg(feature = "resolver")]
+#[test]
+fn the_resolver_answers_a_change_made_through_the_console() {
+    use std::io::{Read, Write};
+    let (running, ann, _) = start("both");
+    // Cargo builds the resolver into the same folder when the workspace is built with `server`.
+    let resolver_bin = Path::new(env!("CARGO_BIN_EXE_ikigai-name-console")).with_file_name(
+        format!("ikigai-name-server{}", std::env::consts::EXE_SUFFIX),
+    );
+    assert!(
+        resolver_bin.exists(),
+        "{} is missing: build it with cargo build --workspace --all-features",
+        resolver_bin.display()
+    );
+    let free = || {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+    };
+    let raw = |at: std::net::SocketAddr, text: &str| -> Option<String> {
+        let mut stream = std::net::TcpStream::connect(at).ok()?;
+        stream.write_all(text.as_bytes()).ok()?;
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).ok()?;
+        Some(answer)
+    };
+    let mut resolver = None;
+    for _ in 0..8 {
+        let at = free();
+        let mut child = Command::new(&resolver_bin)
+            .args(["--listen", &at.to_string(), "--root"])
+            .arg(running.dir.join("domain"))
+            .args(["--tenant", HOST])
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            if raw(at, "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").is_some() {
+                resolver = Some((child, at));
+                break;
+            }
+            if child.try_wait().unwrap().is_some() || std::time::Instant::now() > deadline {
+                let _ = child.kill();
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        if resolver.is_some() {
+            break;
+        }
+    }
+    let (mut child, at) = resolver.expect("the resolver started");
+    let resolve = |path: &str| -> String {
+        raw(
+            at,
+            &format!("GET {path} HTTP/1.1\r\nHost: {HOST}\r\nConnection: close\r\n\r\n"),
+        )
+        .unwrap()
+    };
+    assert!(resolve("/id/ann").starts_with("HTTP/1.1 404"));
+    // Over HTTP, as the operator at this machine.
+    let body = r#"{"target":"https://example.org/ann"}"#;
+    let put = raw(
+        running.http,
+        &format!(
+            "PUT /domain/name/{HOST}/namespace/prefix/id/name/ann HTTP/1.1\r\nHost: {}\r\n\
+             Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            running.http,
+            body.len()
+        ),
+    )
+    .unwrap();
+    assert!(put.starts_with("HTTP/1.1 200"), "{put}");
+    let answer = resolve("/id/ann");
+    assert!(answer.starts_with("HTTP/1.1 30"), "{answer}");
+    assert!(
+        answer
+            .to_ascii_lowercase()
+            .contains("location: https://example.org/ann\r\n"),
+        "{answer}"
+    );
+    // Over QUIC, as the caller on another machine who holds the domain.
+    let as_ann = connect(&running, &ann);
+    let change = json!({"name": "id/ann", "target": "https://example.org/ann-2"}).to_string();
+    ask(
+        &as_ann,
+        Verb::Sink,
+        &domain(HOST, ":change"),
+        &[("content", &change)],
+    )
+    .unwrap();
+    let answer = resolve("/id/ann");
+    assert!(
+        answer
+            .to_ascii_lowercase()
+            .contains("location: https://example.org/ann-2\r\n"),
+        "{answer}"
+    );
+    // Retired through the console: the resolver says it is gone.
+    ask(
+        &as_ann,
+        Verb::Delete,
+        &domain(HOST, ":namespace:prefix:id:name:ann"),
+        &[("reason", "moved away")],
+    )
+    .unwrap();
+    let answer = resolve("/id/ann");
+    assert!(answer.starts_with("HTTP/1.1 410"), "{answer}");
+    let _ = child.kill();
+    let _ = child.wait();
 }
