@@ -1874,6 +1874,31 @@ fn a_hand_edit_made_while_a_save_renames_its_files_is_never_overwritten() {
 }
 
 #[test]
+fn a_history_rewritten_and_killed_half_way_keeps_every_line() {
+    let dir = dir();
+    let (store, _, table) = tabled(&dir);
+    let log = dir.0.join("console").join(HOST).join("change.jsonl");
+    store
+        .commit(HOST, &[point("id/gone2", "https://example.org/g")], AT, "t")
+        .unwrap();
+    // The registry's rename fails, so the request's record is rewritten to say what was not
+    // saved; and the rewrite is killed half way.
+    ikigai_name_console::store::fail_rename_at(Some(1));
+    ikigai_name_console::store::stop_record_half_way();
+    let both = [
+        point("id/ann", "https://example.org/new"),
+        point("doc/a", "https://example.org/b"),
+    ];
+    store.commit(HOST, &both, AT, "t").unwrap_err();
+    assert_eq!(table_rows(&table)[0]["target"], "https://example.org/new");
+    // The row that changed keeps its record, and so does the change before it.
+    let text = std::fs::read_to_string(&log).unwrap();
+    assert!(text.contains("id/gone2"), "{text}");
+    assert!(text.contains("id/ann"), "{text}");
+    assert!(text.ends_with('\n'), "{text}");
+}
+
+#[test]
 fn a_crash_after_the_first_rename_and_a_hand_edit_keep_the_record_of_what_changed() {
     let dir = dir();
     let (store, _, table) = tabled(&dir);

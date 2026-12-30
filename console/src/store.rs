@@ -141,6 +141,7 @@ struct Saving {
 type Hook = Box<dyn FnOnce()>;
 
 thread_local! {
+    static STOP_RECORD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static FAIL_RENAME: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     static BEFORE_COMPARE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
@@ -176,6 +177,13 @@ fn run_before_rename(n: usize) {
 #[doc(hidden)]
 pub fn before_compare(then: impl FnOnce() + 'static) {
     BEFORE_COMPARE.with(|b| *b.borrow_mut() = Some(Box::new(then)));
+}
+
+/// For tests: the next rewrite of a history on this thread stops half way, as a kill does: the
+/// new history is written beside the old one, and not yet renamed over it.
+#[doc(hidden)]
+pub fn stop_record_half_way() {
+    STOP_RECORD.with(|f| f.set(true));
 }
 
 /// For tests: the rename of the `n`th file of the next save on this thread fails, as it does on
@@ -2201,7 +2209,9 @@ impl Store {
                     let _ = fs::remove_file(next);
                 }
                 let settled = self.settle(host, book.past.good, made, saving, &done);
-                let _ = fs::remove_file(&manifest);
+                if settled.is_ok() {
+                    let _ = fs::remove_file(&manifest);
+                }
                 let lost: Vec<&str> = saving
                     .files
                     .iter()
@@ -2239,6 +2249,23 @@ impl Store {
             serde_json::to_writer(&mut lines, change)
                 .map_err(|e| Error::Endpoint(e.to_string()))?;
             lines.push(b'\n');
+        }
+        let length = fs::metadata(&path).map_or(0, |m| m.len());
+        if length > good {
+            // Rewritten beside itself, synced and renamed: a kill at any point leaves the old
+            // history or the new one whole, and never a history cut short of its kept lines.
+            let mut bytes = fs::read(&path).map_err(|e| io(&path, e))?;
+            bytes.truncate(usize::try_from(good).unwrap_or(usize::MAX));
+            bytes.extend_from_slice(&lines);
+            let next = path.with_extension("jsonl.tmp");
+            write_synced(&next, &bytes)?;
+            if STOP_RECORD.with(|f| f.replace(false)) {
+                return Err(Error::Endpoint(
+                    "stopped before the history's rename".into(),
+                ));
+            }
+            fs::rename(&next, &path).map_err(|e| io(&path, e))?;
+            return sync_dir(path.parent().unwrap_or(Path::new(".")));
         }
         let mut file = OpenOptions::new()
             .create(true)
