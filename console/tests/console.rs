@@ -2745,9 +2745,50 @@ fn a_table_under_a_delegation_head_is_left_alone_and_never_written() {
     assert!(left_behind(&dir).is_empty(), "{:?}", left_behind(&dir));
 }
 
+/// A domain nobody added.
+const NOBODY: &str = "nobody.example.org";
+
+/// An answer without what differs from one request to the next on its own: the date, the nonce
+/// of a page's scripts, and the length and the `ETag`, which follow the host's own bytes.
+fn same_words(answer: &str) -> String {
+    answer
+        .lines()
+        .filter(|l| {
+            let l = l.to_ascii_lowercase();
+            !l.starts_with("date:") && !l.starts_with("content-length:") && !l.starts_with("etag:")
+        })
+        .map(|l| match l.find("nonce-") {
+            Some(_) => "(a line with a nonce)",
+            None => l,
+        })
+        .map(|l| {
+            l.split("nonce=\"")
+                .enumerate()
+                .map(|(i, part)| match i {
+                    0 => part.to_string(),
+                    _ => part
+                        .split_once('"')
+                        .map_or(String::new(), |(_, r)| r.to_string()),
+                })
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// What OTHER holds on disk: its registry, and every byte of its history.
+fn other_on_disk(dir: &Dir, store: &Store) -> (usize, Vec<u8>, Vec<u8>) {
+    (
+        store.changes(OTHER).unwrap().len(),
+        std::fs::read(dir.0.join("domain").join(OTHER).join("registry.json")).unwrap(),
+        std::fs::read(dir.0.join("console").join(OTHER).join("change.jsonl")).unwrap(),
+    )
+}
+
 /// Every route the door has, read from the code, with every method, as the owner of HOST asking
-/// about OTHER: each answers as it does for a domain nobody added, shows nothing of OTHER, and
-/// changes nothing of it. The screens behind `/part/{view}` are walked from their list too.
+/// about OTHER: each answers as it does for a domain nobody added, status and words alike with the
+/// host each named, shows nothing of OTHER, and changes nothing of it: its registry and its
+/// history are the same bytes. The screens behind `/part/{view}` are walked from their list too.
 #[tokio::test]
 async fn every_route_in_the_code_keeps_one_domains_caller_out_of_another() {
     let dir = dir();
@@ -2760,10 +2801,7 @@ async fn every_route_in_the_code_keeps_one_domains_caller_out_of_another() {
             "test",
         )
         .unwrap();
-    let before = (
-        store.changes(OTHER).unwrap().len(),
-        std::fs::read(dir.0.join("domain").join(OTHER).join("registry.json")).unwrap(),
-    );
+    let before = other_on_disk(&dir, &store);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let at = listener.local_addr().unwrap();
     let config = door::config(at, "names", "ann").unwrap();
@@ -2804,10 +2842,7 @@ async fn every_route_in_the_code_keeps_one_domains_caller_out_of_another() {
                 })
                 .map(|v| {
                     let p = pattern.replace("{view}", &v);
-                    (
-                        p.replace("{host}", OTHER),
-                        p.replace("{host}", "nobody.example.org"),
-                    )
+                    (p.replace("{host}", OTHER), p.replace("{host}", NOBODY))
                 })
                 .collect()
         } else {
@@ -2815,10 +2850,7 @@ async fn every_route_in_the_code_keeps_one_domains_caller_out_of_another() {
                 .replace("{prefix}", "id")
                 .replace("{+name}", "secret")
                 .replace("{id}", "1");
-            vec![(
-                p.replace("{host}", OTHER),
-                p.replace("{host}", "nobody.example.org"),
-            )]
+            vec![(p.replace("{host}", OTHER), p.replace("{host}", NOBODY))]
         };
         for (theirs, nobodys) in paths {
             for method in ["GET", "PUT", "POST", "DELETE"] {
@@ -2829,9 +2861,16 @@ async fn every_route_in_the_code_keeps_one_domains_caller_out_of_another() {
                 };
                 let (code, answer) =
                     send(at, &format!("{method} {theirs}{query}"), &headers, body).await;
-                let (expected, _) =
+                let (expected, nobody_answer) =
                     send(at, &format!("{method} {nobodys}{query}"), &headers, body).await;
                 assert_eq!(code, expected, "{method} {theirs}: {answer}");
+                // The same words too, with the host each named: a 404 that says "held by
+                // somebody else" would pass on its status alone.
+                assert_eq!(
+                    same_words(&answer.replace(OTHER, NOBODY)),
+                    same_words(&nobody_answer),
+                    "{method} {theirs}"
+                );
                 assert!(
                     !answer.contains("hidden") && !answer.contains("id/secret\""),
                     "{method} {theirs}: {answer}"
@@ -2846,9 +2885,128 @@ async fn every_route_in_the_code_keeps_one_domains_caller_out_of_another() {
         }
     }
     assert!(walked > 100, "{walked}");
-    let after = (
-        store.changes(OTHER).unwrap().len(),
-        std::fs::read(dir.0.join("domain").join(OTHER).join("registry.json")).unwrap(),
+    assert!(before == other_on_disk(&dir, &store), "OTHER changed");
+}
+
+/// Every name the kernel binds, read from the kernel, with every verb, as a caller over QUIC who
+/// holds HOST asking about OTHER: the QUIC door answers any bound name, not only the HTTP routes.
+/// Each answers as it does for a domain nobody added, with the host each named, shows nothing of
+/// OTHER, and changes none of its bytes.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_name_the_kernel_binds_keeps_one_domains_caller_out_of_another() {
+    let dir = dir();
+    let (store, kernel) = over(&dir);
+    store
+        .commit(
+            OTHER,
+            &[point("id/secret", "https://example.org/hidden")],
+            AT,
+            "test",
+        )
+        .unwrap();
+    let before = other_on_disk(&dir, &store);
+    // Exactly what the QUIC door gives a caller who may change HOST.
+    let cap = ikigai_name_console::remote::grants(
+        &ikigai_name_console::remote::Client {
+            name: "ann".into(),
+            certificate: "ann.pem".into(),
+            read: Default::default(),
+            write: [HOST.to_string()].into(),
+        },
+        "resolver.example",
     );
-    assert!(before == after, "OTHER changed");
+    let hex = |s: &str| s.bytes().map(|b| format!("{b:02x}")).collect::<String>();
+    // Every variable a pattern has, filled for a host: a view of each screen, and anything else
+    // as the address of the host's secret name.
+    let fill = |pattern: &str, host: &str| -> Vec<String> {
+        let views: Vec<String> = if pattern.contains("{view}") {
+            ikigai_name_console::screen::SCREENS
+                .iter()
+                .flat_map(|kind| {
+                    [
+                        format!("{kind}~{host}"),
+                        format!("{kind}~{host}~{}", hex("id/secret")),
+                        format!("{kind}~{host}~{}", hex("1")),
+                    ]
+                })
+                .collect()
+        } else {
+            vec![String::new()]
+        };
+        let secret = format!(
+            "{}{host}:namespace:prefix:id:name:secret",
+            data::DOMAIN_NAME
+        );
+        views
+            .iter()
+            .map(|view| {
+                let mut out = pattern
+                    .replace("{view}", view)
+                    .replace("{host}", host)
+                    .replace("{id}", "1")
+                    .replace("{prefix}", "id")
+                    .replace("{name}", "secret");
+                while let Some(start) = out.find('{') {
+                    let end = out[start..].find('}').map_or(out.len(), |e| start + e + 1);
+                    out.replace_range(start..end, &secret);
+                }
+                out
+            })
+            .collect()
+    };
+    let change = r#"{"name":"id/secret","target":"https://example.org/mine"}"#;
+    let ask = |iri: String, verb: Verb, with_args: bool, host: &'static str| {
+        let (kernel, cap) = (kernel.clone(), cap.clone());
+        async move {
+            let Ok(iri) = Iri::parse(&iri) else {
+                return "(not an IRI)".to_string();
+            };
+            let mut request = Request::new(verb, iri);
+            if with_args {
+                for (k, v) in [
+                    ("content", change),
+                    ("content-type", "application/json"),
+                    ("name", "id/secret"),
+                    ("q", "id"),
+                    ("reason", "mine"),
+                    ("domain", host),
+                    ("state", "live"),
+                    ("received", AT),
+                ] {
+                    request = request.with_arg(k, ArgRef::Inline(v.as_bytes().to_vec()));
+                }
+            }
+            let asked = kernel.issue(request, &cap);
+            match tokio::time::timeout(std::time::Duration::from_secs(10), asked).await {
+                Ok(Ok(answer)) => format!("ok: {}", String::from_utf8_lossy(&answer.bytes)),
+                Ok(Err(e)) => format!("refused: {e}"),
+                Err(_) => "(no answer in ten seconds)".to_string(),
+            }
+        }
+    };
+    let mut walked = 0;
+    for entry in kernel.entries().unwrap() {
+        let (theirs, nobodys) = (fill(&entry.pattern, OTHER), fill(&entry.pattern, NOBODY));
+        for (theirs, nobodys) in theirs.into_iter().zip(nobodys) {
+            for verb in [
+                Verb::Source,
+                Verb::Sink,
+                Verb::Exists,
+                Verb::Delete,
+                Verb::Meta,
+            ] {
+                for with_args in [false, true] {
+                    let answer = ask(theirs.clone(), verb, with_args, OTHER).await;
+                    let expected = ask(nobodys.clone(), verb, with_args, NOBODY).await;
+                    let said = format!("{verb:?} {theirs} (args: {with_args})");
+                    assert_eq!(answer.replace(OTHER, NOBODY), expected, "{said}");
+                    // Where OTHER's name points; the arguments name `id/secret` themselves.
+                    assert!(!answer.contains("example.org/hidden"), "{said}: {answer}");
+                    walked += 1;
+                }
+            }
+        }
+    }
+    assert!(walked > 1000, "{walked}");
+    assert!(before == other_on_disk(&dir, &store), "OTHER changed");
 }

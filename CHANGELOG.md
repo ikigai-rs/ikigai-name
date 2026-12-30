@@ -16,8 +16,10 @@
   (`urn:cap:name:console:address:{host}`): a caller's own domains and the resolver's host.
 - The resolver and the console as two system users: unit files in `console/deploy/`, a README
   table of what each may write, and a threat model.
-- A test takes the console's routes from the code (and its screens from `screen::SCREENS`) and
-  proves one domain's caller can neither read nor change another's on any of them; another runs
+- Two tests prove one domain's caller can neither read nor change another's: one walks the HTTP
+  routes from the code (and the screens from `screen::SCREENS`), the other every name the kernel
+  binds, as the QUIC door answers any of them. Each compares the whole answer with a domain
+  nobody added, the host replaced, and the other domain's registry and history bytes; another runs
   the console beside the real resolver and sees a change made over HTTP and over QUIC answered.
 
 - **The console changes names that are rows of a table** (ledger #5414): a name below a
