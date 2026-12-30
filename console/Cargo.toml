@@ -18,6 +18,8 @@ ikigai-name = { path = ".." }
 ikigai-ui = "0.7.0"
 ikigai-vocab = "0.5.7"
 ikigai-web = "0.7.0"
+# The door for a caller on another machine, known by its pinned client certificate.
+ikigai-quic = "0.8.1"
 # One console per folder. std has `File::try_lock` from Rust 1.89, and this workspace promises 1.88.
 rustix = { version = "1", features = ["fs"] }
 serde = { version = "1", features = ["derive"] }
@@ -25,5 +27,7 @@ serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time"] }
 
 [dev-dependencies]
+# The client side of the QUIC door, in its tests.
+ikigai-resolve = "0.8.1"
 ikigai-conformance = "0.16.0"
 futures = "0.3"

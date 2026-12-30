@@ -1,10 +1,11 @@
-//! `ikigai-name-console DIR [--listen 127.0.0.1:1072] [--look DIR] [--resolver HOST] [--as NAME]`
+//! `ikigai-name-console DIR [--listen 127.0.0.1:1072] [--look DIR] [--resolver HOST] [--as NAME]
+//! [--quic ADDR --clients FILE [--quic-identity DIR]]`
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use ikigai_name_console::{door, kernel, look::Look, store::Store, system_lookup};
+use ikigai_name_console::{door, kernel, look::Look, remote, store::Store, system_lookup};
 
 const USAGE: &str = "\
 usage: ikigai-name-console DIR [options]
@@ -15,6 +16,11 @@ usage: ikigai-name-console DIR [options]
   --look DIR        a folder of colors, styles and pictures (a plain look)
   --resolver HOST   the host new domains point their DNS at (iriref.org)
   --as NAME         who the history says made each change (operator)
+  --quic ADDR       also take callers on other machines over QUIC, at ADDR (UDP), each known
+                    by its client certificate; needs --clients
+  --clients FILE    the callers over QUIC, their certificates and their domains (see README)
+  --quic-identity DIR
+                    this door's certificate and key, made there the first time (DIR/quic)
 ";
 
 struct Options {
@@ -23,6 +29,9 @@ struct Options {
     look: Option<PathBuf>,
     resolver: String,
     person: String,
+    quic: Option<String>,
+    clients: Option<PathBuf>,
+    quic_identity: Option<PathBuf>,
 }
 
 fn options(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
@@ -32,6 +41,9 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
         look: None,
         resolver: "iriref.org".into(),
         person: "operator".into(),
+        quic: None,
+        clients: None,
+        quic_identity: None,
     };
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or_else(|| format!("{arg} needs a value"));
@@ -51,6 +63,9 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
                 }
                 o.person = given;
             }
+            "--quic" => o.quic = Some(value()?),
+            "--clients" => o.clients = Some(value()?.into()),
+            "--quic-identity" => o.quic_identity = Some(value()?.into()),
             _ if arg.starts_with('-') => return Err(format!("unknown option {arg}")),
             _ if o.dir.as_os_str().is_empty() => o.dir = arg.into(),
             _ => return Err(format!("one folder only, and {arg} is a second")),
@@ -58,6 +73,11 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
     }
     if o.dir.as_os_str().is_empty() {
         return Err("give the folder of domains".into());
+    }
+    if o.quic.is_some() != o.clients.is_some() {
+        return Err(
+            "--quic and --clients go together: the door lets in only the callers listed".into(),
+        );
     }
     Ok(o)
 }
@@ -80,6 +100,25 @@ async fn run(o: Options) -> Result<(), String> {
         store,
         std::time::Duration::from_secs(2),
     ));
+    if let (Some(quic), Some(clients)) = (&o.quic, &o.clients) {
+        let addr: std::net::SocketAddr = quic
+            .parse()
+            .map_err(|_| format!("--quic: {quic} is not an address and port"))?;
+        remote::read_clients(clients)?;
+        let identity = remote::identity(&o.quic_identity.clone().unwrap_or(o.dir.join("quic")))?;
+        let socket = remote::bind(addr)?;
+        let bound = socket.local_addr().map_err(|e| e.to_string())?;
+        let fingerprint =
+            ikigai_quic::fingerprint_of_pem(&identity.cert_pem).map_err(|e| e.to_string())?;
+        let (kernel, clients) = (kernel.clone(), clients.clone());
+        std::thread::spawn(move || {
+            if let Err(e) = remote::serve(kernel, socket, &identity, clients) {
+                eprintln!("ikigai-name-console: the QUIC door stopped: {e}");
+                std::process::exit(1);
+            }
+        });
+        println!("ikigai-name-console: quic://{bound} (callers listed in --clients; this door's certificate is {fingerprint})");
+    }
     println!("ikigai-name-console: http://{at}/ (this machine only; there is no sign-in yet)");
     ikigai_web::serve_with_listener(kernel, cap, listener, config)
         .await

@@ -24,6 +24,7 @@ pub mod data;
 pub mod door;
 pub mod look;
 pub mod page;
+pub mod remote;
 pub mod screen;
 pub mod store;
 pub mod view;

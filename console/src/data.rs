@@ -346,12 +346,15 @@ fn next_href(at: &str, asked: &[(&str, &str)]) -> String {
     format!("{at}?{}", asked.join("&"))
 }
 
-fn stamped<'a>(inv: &'a Invocation<'_>) -> Result<(&'a str, &'a str), Error> {
+fn stamped<'a>(inv: &'a Invocation<'_>) -> Result<(std::borrow::Cow<'a, str>, &'a str), Error> {
     // The door states both on every write, off the connection.
-    Ok((
-        inv.inline_str("received")?,
-        inv.optional_str("principal")?.unwrap_or("unknown"),
-    ))
+    let by = inv.optional_str("principal")?.unwrap_or("unknown");
+    // The QUIC door names its caller and states no time, so whatever `received` a remote caller
+    // sent is not believed: the time is this program's own.
+    if by.starts_with(crate::remote::PRINCIPAL) {
+        return Ok((crate::remote::now().into(), by));
+    }
+    Ok((inv.inline_str("received")?.into(), by))
 }
 
 fn answer_write(answer: &Value) -> Result<Representation, Error> {
@@ -498,6 +501,7 @@ fn domains(store: Arc<Store>) -> AsyncFnEndpoint {
         Box::pin(async move {
             if inv.request.verb == Verb::Sink {
                 let (at, by) = stamped(inv)?;
+                let at: &str = &at;
                 let (host, word) = domain_fields(body(inv)?)?;
                 let given = inv.optional_str("domain")?.map(str::to_string).or(host);
                 let host = store::host(given.as_deref().unwrap_or_default())?;
@@ -613,6 +617,7 @@ fn domain(store: Arc<Store>) -> AsyncFnEndpoint {
                 if inv.request.verb == Verb::Sink {
                     // `PUT /domain/name/{host}` is the set's own Sink with the host filled in.
                     let (at, by) = stamped(inv)?;
+                    let at: &str = &at;
                     let mut request = Request::new(Verb::Sink, iri(DOMAIN)?)
                         .with_arg(
                             "domain",
@@ -763,6 +768,7 @@ fn one_name(store: Arc<Store>) -> AsyncFnEndpoint {
                 });
             }
             let (at, by) = stamped(inv)?;
+            let at: &str = &at;
             let mut request = Request::new(Verb::Sink, iri(history(&host))?)
                 .with_arg("name", ArgRef::Inline(name.clone().into()))
                 .with_arg("received", ArgRef::Inline(at.into()))
@@ -881,6 +887,7 @@ fn changes(store: Arc<Store>) -> AsyncFnEndpoint {
                 }
                 writable(inv, &host)?;
                 let (at, by) = stamped(inv)?;
+                let at: &str = &at;
                 let proposals = match body(inv)? {
                     Body::None => vec![from_pairs(named(inv)?)?],
                     Body::Form(pairs) => vec![from_pairs(pairs)?],
