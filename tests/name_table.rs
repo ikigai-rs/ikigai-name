@@ -1077,3 +1077,20 @@ fn the_public_resolver_binds_none_of_the_writes() {
         .to_string()
         .contains("withdrawn"));
 }
+
+/// Round five, point 4: only writes are refused on a row; asking whether one exists is a read.
+#[test]
+fn exists_on_a_row_is_a_read() {
+    let w = world();
+    let owner = Capability::scoped([admin_scope("exact")]);
+    let ask = |iri: &str| {
+        block_on(
+            w.kernel
+                .issue(Request::new(Verb::Exists, Iri::parse(iri).unwrap()), &owner),
+        )
+    };
+    ask("urn:name:namespace:prefix:exact:name:held").unwrap();
+    let missing = ask("urn:name:namespace:prefix:exact:name:nobody").unwrap_err();
+    assert!(matches!(missing, Error::NotFound(_)), "{missing:?}");
+    ask("urn:name:namespace:prefix:exact:name").unwrap();
+}

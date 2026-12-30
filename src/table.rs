@@ -798,7 +798,7 @@ pub(crate) fn row() -> AsyncFnEndpoint {
 /// other verb here is refused rather than answered as a read.
 fn read_only(inv: &Invocation<'_>) -> Result<()> {
     match inv.request.verb {
-        Verb::Source | Verb::Meta => Ok(()),
+        Verb::Source | Verb::Meta | Verb::Exists => Ok(()),
         verb => Err(Error::Unsupported {
             verb: Some(verb),
             detail: "name: this server only reads a table of names; change a row with the \
