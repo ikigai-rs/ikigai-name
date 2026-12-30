@@ -215,14 +215,20 @@ install -d -o ikigai-name-console -g ikigai-names -m 0750 /srv/names/domain/id.e
 install -d -o ikigai-name-console -g ikigai-names -m 0700 /srv/names/console
 # Before the resolver counts names for a domain: its seen/ folder, the resolver's own.
 install -d -o ikigai-name -g ikigai-names -m 0750 /srv/names/domain/id.example.org/seen
+# Who may connect over QUIC: nobody yet. The console does not start without this file.
+install -d -m 0755 /etc/ikigai-name-console
+echo '{"clients": []}' > /etc/ikigai-name-console/clients.json
+chmod 0644 /etc/ikigai-name-console/clients.json
 ```
 
-Then start the console, add the domain, and only then the resolver, which exits when the folder
-of a domain it serves holds no registry yet:
+Copy the two programs to `/usr/local/bin` and the two unit files to `/etc/systemd/system`. Then
+start the console, add the domain, and only then start the resolver, which exits when the folder
+of a domain it serves is missing:
 
 ```sh
+systemctl daemon-reload
 systemctl start ikigai-name-console
-curl -X PUT -H 'content-type: application/json' -d '{"state": "live"}' \
+curl --retry 5 --retry-connrefused -X PUT -H 'content-type: application/json' -d '{"state": "live"}' \
   http://127.0.0.1:1072/domain/name/id.example.org
 systemctl start ikigai-name-server
 ```
@@ -235,7 +241,8 @@ systemctl start ikigai-name-server
 
 Both units set `ProtectSystem=strict` with one `ReadWritePaths` each; the file modes above narrow
 the resolver's further, to `seen/`. The clients file, `/etc/ikigai-name-console/clients.json`, is
-root's, readable by the console's user, and written by neither program.
+root's, readable by the console's user, and written by neither program. It holds names, domains
+and public certificates, never a key.
 
 ## Threat model
 
