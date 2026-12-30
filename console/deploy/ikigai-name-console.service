@@ -1,0 +1,26 @@
+# The console: changes names. Its user, ikigai-name-console, is in the group ikigai-names and
+# owns the folder of domains; the resolver reads it through the group.
+[Unit]
+Description=ikigai-name console
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=ikigai-name-console
+Group=ikigai-names
+ExecStart=/usr/local/bin/ikigai-name-console /srv/names --listen 127.0.0.1:1072 \
+  --quic [::]:1073 --clients /etc/ikigai-name-console/clients.json \
+  --quic-identity /var/lib/ikigai-name-console/quic
+StateDirectory=ikigai-name-console
+StateDirectoryMode=0700
+ProtectSystem=strict
+ReadWritePaths=/srv/names
+ProtectHome=true
+PrivateTmp=true
+NoNewPrivileges=true
+# Group-readable, so the resolver reads what is written; nobody else reads it.
+UMask=0027
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

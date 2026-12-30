@@ -1,0 +1,23 @@
+# The resolver: answers names, writes nothing but its counts.
+# Its user, ikigai-name, is in the group ikigai-names and owns only each domain's seen/ folder.
+[Unit]
+Description=ikigai-name resolver
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=ikigai-name
+Group=ikigai-names
+ExecStart=/usr/local/bin/ikigai-name-server --listen 127.0.0.1:8080 \
+  --root /srv/names/domain --tenant id.example.org --count-names
+# Everything is read-only but the domains' folders, and there the file modes leave it only seen/.
+ProtectSystem=strict
+ReadWritePaths=/srv/names/domain
+ProtectHome=true
+PrivateTmp=true
+NoNewPrivileges=true
+UMask=0027
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

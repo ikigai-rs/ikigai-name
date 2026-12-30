@@ -10,6 +10,10 @@ cargo run -p ikigai-name-console -- ~/srv/console --as ann
 ⚠ **There is no sign-in yet.** Whoever reaches the door is taken for the operator, so it refuses
 to listen on any address but this machine's own.
 
+A caller on another machine comes in by another door: QUIC, with a client certificate the
+operator listed, and only to the domains listed beside it. See
+[Callers on other machines](#callers-on-other-machines).
+
 ## What it does
 
 - **Domains.** Add one, see the DNS record it needs, and see whether that record is there.
@@ -148,6 +152,93 @@ a name: an entry answers for everything under it and a row only for itself, so `
 303 while `id/ann` was an entry, is a 404 once it is a row, and below a retired name a 410
 becomes a 404. Add a row for each such address people use before the move.
 
+## Callers on other machines
+
+```sh
+ikigai-name-console ~/srv/console --quic '[::]:1073' --clients ~/srv/clients.json
+# ikigai-name-console: quic://[::]:1073 (callers listed in --clients; this door's certificate is 3f…)
+```
+
+The caller speaks the ikigai wire protocol over QUIC (`ikigai-quic`), with TLS 1.3 and a client
+certificate on both ends, to the same resources as the HTTP door: `urn:name:domain:name:{host}:change`
+and the rest, with the same answers. There is no authority that issues certificates: each side
+pins the other's. The door's own certificate and key are made the first time in
+`--quic-identity DIR` (`DIR/quic` of the folder of domains unless given), the key readable by its
+owner only; a caller pins `cert.pem`. The operator lists each caller:
+
+```json
+{"clients": [
+  {"name": "ann", "certificate": "ann.pem", "read": ["id.example.org"], "write": ["id.example.org"]},
+  {"name": "audit", "certificate": "audit.pem", "read": ["id.example.org", "names.example.net"]}
+]}
+```
+
+- `certificate` is the caller's PEM, relative to the clients file. It is matched by the SHA-256
+  of its DER, so two callers never share a name by chance.
+- `read` and `write` are domains, one by one. Changing a domain needs reading it, so `write`
+  gives both. There is no "all domains", and a caller over QUIC never adds a domain or says that
+  the resolver serves one: those stay with the operator at this machine.
+- A domain a caller may not read answers exactly what a domain nobody added answers: 404.
+- The history says `urn:name:console:client:{name}` made the change, at this program's own time:
+  a `received` the caller sends is not believed.
+- The file is read at every handshake and every new connection, and a connection lives five
+  minutes at most, so a caller removed, or a domain taken from it, holds nothing longer than that.
+  A file that cannot be read lets nobody in, and the console refuses to start on one.
+
+**The seam for other ways in.** `remote::grants` (in [`src/remote.rs`](src/remote.rs)) turns
+who is asking into what they may do, and `door::operator` does the same for this machine. Signed
+HTTP requests and sign-in with a passkey are items of their own; each is another way of knowing
+who is asking that ends in a `remote::Client` and the same grants.
+
+## Two programs, two users
+
+The resolver and the console run as two system users, sharing one group, so the resolver cannot
+change a name even if it is taken over, and every name keeps answering if the console stops.
+Unit files: [`deploy/ikigai-name-server.service`](deploy/ikigai-name-server.service) and
+[`deploy/ikigai-name-console.service`](deploy/ikigai-name-console.service).
+
+```sh
+groupadd --system ikigai-names
+useradd --system --gid ikigai-names --no-create-home ikigai-name           # the resolver
+useradd --system --gid ikigai-names --no-create-home ikigai-name-console   # the console
+install -d -o ikigai-name-console -g ikigai-names -m 0750 /srv/names
+# Before the resolver counts names for a domain: its seen/ folder, the resolver's own.
+install -d -o ikigai-name -g ikigai-names -m 0750 /srv/names/domain/id.example.org/seen
+```
+
+| who | may write | reads |
+|---|---|---|
+| the resolver, `ikigai-name` | `/srv/names/domain/{host}/seen/` and nothing else (`--count-names`) | each domain's `registry.json` and tables, through the group |
+| the console, `ikigai-name-console` | `/srv/names/domain/{host}/` (the registry, its tables and the files prepared beside them), `/srv/names/console/`, `/var/lib/ikigai-name-console/` (its QUIC identity) | the resolver's `seen/` sets, through the group, for a trial's `asked` |
+| nobody else | nothing here | nothing: files are made with `UMask=0027` |
+
+Both units set `ProtectSystem=strict` with one `ReadWritePaths` each; the file modes above narrow
+the resolver's further, to `seen/`. The clients file, `/etc/ikigai-name-console/clients.json`, is
+root's, readable by the console's user, and written by neither program.
+
+## Threat model
+
+What the console protects: who may change where a domain's names point, and the record of every
+change. What it does not have to protect: the names' answers, which are public and served by the
+resolver.
+
+| threat | what stops it | what remains |
+|---|---|---|
+| A page on another site makes the browser at this machine change a name | the HTTP door answers only its own `Host` on loopback, a write must come from its own origin, and `If-Match` is refused | a program on this machine is the operator: it holds every domain |
+| Someone on the network reaches the HTTP door | it refuses to listen on any address but loopback | — |
+| A caller over QUIC reads or changes another's domain | grants are per domain, from the clients file; another domain answers 404, as one nobody added; a test takes the console's routes from the code and tries every one | — |
+| A stolen client certificate and key | the operator removes the caller from the clients file: refused at its next connection, and cut off within five minutes | what it changed before; the history names it, and each change can be undone |
+| A caller backdates a change in the history | the time is this program's own on the QUIC door | — |
+| The resolver is taken over | it runs as its own user, and may write only its counts | it may answer wrongly while it runs; the registry is untouched |
+| The console is taken over | it runs as its own user, with no write outside its folders | it can change every name it serves: it is the authority |
+| The console stops or its door is flooded | the resolver reads the files on its own, so every name keeps answering | no change can be made until it is back |
+| Two writers at once | `version` is checked with the write; 409 and nothing written | — |
+| A crash mid-write | prepared files, a record, then renames, finished or undone at the next start | see "Where it keeps things" |
+| A hand edit of a file | shown on every open page, with a new version | a window of microseconds before a rename, said above |
+
+Not covered here: a person's sign-in, signed requests, limits on how often a caller may write,
+and proof that a domain is yours beyond its DNS address.
+
 ## Who may do what
 
 | grant | allows |
@@ -159,7 +250,8 @@ becomes a 404. Add a row for each such address people use before the move.
 | `urn:cap:name:console:address` | ask DNS where a domain points |
 
 The local operator holds the first two for each domain by name, never for all of them at once, so
-the rules a signed-in owner will meet are the ones in use now.
+the rules a signed-in owner will meet are the ones in use now. A caller over QUIC holds the first
+two for the domains listed beside it, and the last.
 
 ## A look of your own
 
