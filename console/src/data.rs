@@ -346,12 +346,15 @@ fn next_href(at: &str, asked: &[(&str, &str)]) -> String {
     format!("{at}?{}", asked.join("&"))
 }
 
-fn stamped<'a>(inv: &'a Invocation<'_>) -> Result<(&'a str, &'a str), Error> {
+fn stamped<'a>(inv: &'a Invocation<'_>) -> Result<(std::borrow::Cow<'a, str>, &'a str), Error> {
     // The door states both on every write, off the connection.
-    Ok((
-        inv.inline_str("received")?,
-        inv.optional_str("principal")?.unwrap_or("unknown"),
-    ))
+    let by = inv.optional_str("principal")?.unwrap_or("unknown");
+    // The QUIC door names its caller and states no time, so whatever `received` a remote caller
+    // sent is not believed: the time is this program's own.
+    if by.starts_with(crate::remote::PRINCIPAL) {
+        return Ok((crate::remote::now().into(), by));
+    }
+    Ok((inv.inline_str("received")?.into(), by))
 }
 
 fn answer_write(answer: &Value) -> Result<Representation, Error> {
@@ -498,6 +501,7 @@ fn domains(store: Arc<Store>) -> AsyncFnEndpoint {
         Box::pin(async move {
             if inv.request.verb == Verb::Sink {
                 let (at, by) = stamped(inv)?;
+                let at: &str = &at;
                 let (host, word) = domain_fields(body(inv)?)?;
                 let given = inv.optional_str("domain")?.map(str::to_string).or(host);
                 let host = store::host(given.as_deref().unwrap_or_default())?;
@@ -613,6 +617,7 @@ fn domain(store: Arc<Store>) -> AsyncFnEndpoint {
                 if inv.request.verb == Verb::Sink {
                     // `PUT /domain/name/{host}` is the set's own Sink with the host filled in.
                     let (at, by) = stamped(inv)?;
+                    let at: &str = &at;
                     let mut request = Request::new(Verb::Sink, iri(DOMAIN)?)
                         .with_arg(
                             "domain",
@@ -763,6 +768,7 @@ fn one_name(store: Arc<Store>) -> AsyncFnEndpoint {
                 });
             }
             let (at, by) = stamped(inv)?;
+            let at: &str = &at;
             let mut request = Request::new(Verb::Sink, iri(history(&host))?)
                 .with_arg("name", ArgRef::Inline(name.clone().into()))
                 .with_arg("received", ArgRef::Inline(at.into()))
@@ -881,6 +887,7 @@ fn changes(store: Arc<Store>) -> AsyncFnEndpoint {
                 }
                 writable(inv, &host)?;
                 let (at, by) = stamped(inv)?;
+                let at: &str = &at;
                 let proposals = match body(inv)? {
                     Body::None => vec![from_pairs(named(inv)?)?],
                     Body::Form(pairs) => vec![from_pairs(pairs)?],
@@ -1144,6 +1151,15 @@ fn address(lookup: Lookup) -> AsyncFnEndpoint {
             let lookup = lookup.clone();
             Box::pin(async move {
                 let host = store::host(inv.bindings.get("host").unwrap_or_default())?;
+                // One host at a time, as reading a domain: a caller asks about its own domains
+                // and the resolver's host, and the console's DNS is no tool for any other.
+                let scope = format!("{CAP_ADDRESS}{host}");
+                if !inv.capability.satisfies(&scope) {
+                    return Err(Error::Denied(ikigai_core::Denial::lacking(
+                        format!("you may not ask where {host} points"),
+                        vec![scope],
+                    )));
+                }
                 let mut found = lookup(host).await;
                 found.sort();
                 found.dedup();
@@ -1161,12 +1177,28 @@ fn address(lookup: Lookup) -> AsyncFnEndpoint {
         .action(
             ActionSpec::new(Verb::Source)
                 .summary("the addresses")
-                .requires(CAP_ADDRESS)
+                .requires(format!("{CAP_ADDRESS}*"))
                 .input(host_arg())
                 .output(JSON),
         ),
     )
 }
 
-/// Asking DNS about a host needs this.
-pub const CAP_ADDRESS: &str = "urn:cap:name:console:address";
+/// Asking DNS about a host needs this, followed by the host.
+pub const CAP_ADDRESS: &str = "urn:cap:name:console:address:";
+
+/// The address grants of a caller who reads `hosts`: each of them, and the resolver's host,
+/// which a domain's setup compares them with. A caller who reads no domain asks about nothing.
+pub fn address_grants<'a>(
+    hosts: impl IntoIterator<Item = &'a String>,
+    resolver: &str,
+) -> Vec<String> {
+    let mut scopes: Vec<String> = hosts
+        .into_iter()
+        .map(|h| format!("{CAP_ADDRESS}{h}"))
+        .collect();
+    if !scopes.is_empty() {
+        scopes.push(format!("{CAP_ADDRESS}{resolver}"));
+    }
+    scopes
+}

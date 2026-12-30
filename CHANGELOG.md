@@ -2,6 +2,26 @@
 
 ## Unreleased (0.11.0)
 
+- **Rust 1.89 is the minimum** (was 1.88), for `ikigai-name` and the console both: the
+  console's QUIC door takes `ikigai-quic`, which brings in `ikigai-resolve`, and that declares
+  1.89. The workspace is checked as one, so the crate's promise rises with it.
+- **The console takes callers on other machines** (ledger #5415): `--quic ADDR --clients FILE`
+  opens a QUIC door where each caller is known by its pinned client certificate and holds the
+  domains its entry lists, to read or to change, one by one. A domain it does not hold answers
+  404, as one nobody added; it never adds a domain or makes one live. The history names it
+  `urn:name:console:client:{name}`, at the console's own time. The clients file is read at every
+  connection, and a connection lives five minutes at most.
+  A clients file that lists a name or a certificate twice, or a client named `operator`, is
+  refused and names it. Asking the console's DNS where a host points is granted host by host
+  (`urn:cap:name:console:address:{host}`): a caller's own domains and the resolver's host.
+- The resolver and the console as two system users: unit files in `console/deploy/`, a README
+  table of what each may write, and a threat model.
+- Two tests prove one domain's caller can neither read nor change another's: one walks the HTTP
+  routes from the code (and the screens from `screen::SCREENS`), the other every name the kernel
+  binds, as the QUIC door answers any of them. Each compares the whole answer with a domain
+  nobody added, the host replaced, and the other domain's registry and history bytes; another runs
+  the console beside the real resolver and sees a change made over HTTP and over QUIC answered.
+
 - **The console changes names that are rows of a table** (ledger #5414): a name below a
   redirect entry with a `urn:file:` table is read, changed, tried, retired and undone
   through the same addresses and history as a name that is an entry of its own. A changed table

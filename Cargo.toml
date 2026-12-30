@@ -15,7 +15,11 @@ edition = "2021"
 # Raised to 1.88 for 0.7.0 (2026-11-15): a fresh resolve now takes icu 2.4 (through
 # url/idna) and sha2 0.11.1, which declare 1.88. Edition 2021's resolver does not
 # read rust-version, so 1.87 was already false for anyone resolving without our lock.
-rust-version = "1.88"
+# Raised to 1.89 for 0.11.0 (2026-12-30): the console's QUIC door takes ikigai-quic, which
+# brings in ikigai-resolve, and that declares 1.89. The console is a member of this
+# workspace, so the shared CI's msrv job checks it with this crate's rust-version; keeping
+# 1.88 here would have it check a promise the workspace no longer keeps.
+rust-version = "1.89"
 license = "MIT OR Apache-2.0"
 description = "Persistent-identifier resolution as an ikigai module: urn:name:* resolves curated IRIs against an externalized, capability-scoped registry — hosted, redirected or mirrored — so a namespace outlives the domain that first served it."
 authors = ["Brian Sletten <brian.sletten@gmail.com>"]

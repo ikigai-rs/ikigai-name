@@ -11,7 +11,7 @@ use ikigai_web::{
     Refusal, Route, RouteTable,
 };
 
-use crate::data::{CAP_ADD, CAP_ADDRESS, CAP_OPERATE, CAP_READ, CAP_WRITE};
+use crate::data::{address_grants, CAP_ADD, CAP_OPERATE, CAP_READ, CAP_WRITE};
 use crate::store::Store;
 
 /// Who the history says made a change, before the name given with `--as`.
@@ -128,16 +128,21 @@ fn admit(port: u16) -> AdmitFn {
 /// It names the person itself. `principal_fn` alone names them on a page's reads but not on its
 /// update stream (ikigai-web 0.7.0 to 0.8.1), and a stream hears only what the same authority
 /// read, so an open page would never hear a change.
-pub fn operator(store: Arc<Store>, person: &str) -> CapFn {
+///
+/// `resolver` is the resolver's host, whose address a domain's setup asks for beside the domain's.
+pub fn operator(store: Arc<Store>, person: &str, resolver: &str) -> CapFn {
     let person = format!("{PRINCIPAL}{person}");
+    let resolver = resolver.to_string();
     Arc::new(move |_: &HttpRequest| {
-        let mut scopes: Vec<String> = [CAP_ADD, CAP_OPERATE, CAP_ADDRESS, "urn:cap:kernel:listen"]
+        let mut scopes: Vec<String> = [CAP_ADD, CAP_OPERATE, "urn:cap:kernel:listen"]
             .map(String::from)
             .to_vec();
-        for host in store.hosts().unwrap_or_default() {
+        let hosts = store.hosts().unwrap_or_default();
+        for host in &hosts {
             scopes.push(format!("{CAP_READ}{host}"));
             scopes.push(format!("{CAP_WRITE}{host}"));
         }
+        scopes.extend(address_grants(&hosts, &resolver));
         let all = Capability::scoped(scopes);
         all.with_principal(&person).unwrap_or(all)
     })

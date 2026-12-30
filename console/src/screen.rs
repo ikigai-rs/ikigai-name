@@ -315,9 +315,33 @@ fn refusal(e: Error) -> Result<(String, String), Error> {
 
 // ---- the screens ------------------------------------------------------------------------
 
+/// Every kind of screen, which is every page a `/part/{view}` address can show. A kind not here
+/// answers nothing, so a test that walks this list walks every screen.
+pub const SCREENS: &[&str] = &[
+    "domains-list",
+    "add",
+    "head",
+    "names",
+    "point",
+    "name-head",
+    "name-now",
+    "name-change",
+    "trial",
+    "try",
+    "history-head",
+    "changes",
+    "change",
+    "setup",
+    "saved",
+    "added",
+];
+
 async fn screen(inv: &Invocation<'_>, view: &View) -> Result<Node, Error> {
     let host = view.host.as_str();
     let arg = view.arg.as_str();
+    if !SCREENS.contains(&view.kind.as_str()) {
+        return Err(Error::NotFound(format!("no page {}", view.kind)));
+    }
     match view.kind.as_str() {
         "domains-list" => domains(inv, arg).await,
         "add" => Ok(add("", "")),

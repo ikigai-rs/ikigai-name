@@ -464,7 +464,11 @@ pub(crate) fn epoch_days(text: &str) -> Option<i64> {
 
 /// An instant as `YYYY-MM-DDTHH:MM:SSZ`, or `None` outside the years 0001 to 9999,
 /// which an offset can reach from a date at either end.
-pub(crate) fn format_utc(seconds: i64) -> Option<String> {
+///
+/// Public for the console, which stamps its changes with it, so there is one date routine;
+/// not part of this crate's promised API.
+#[doc(hidden)]
+pub fn format_utc(seconds: i64) -> Option<String> {
     let days = seconds.div_euclid(86_400);
     let second_of_day = seconds.rem_euclid(86_400);
     // Civil from days, the inverse of `epoch_days`.
