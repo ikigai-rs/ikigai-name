@@ -201,15 +201,31 @@ Unit files: [`deploy/ikigai-name-server.service`](deploy/ikigai-name-server.serv
 groupadd --system ikigai-names
 useradd --system --gid ikigai-names --no-create-home ikigai-name           # the resolver
 useradd --system --gid ikigai-names --no-create-home ikigai-name-console   # the console
+# One folder at a time: `install -d` gives the owner to the last folder only, and a folder
+# above it left to root would keep the console from adding its domain (a 500).
 install -d -o ikigai-name-console -g ikigai-names -m 0750 /srv/names
+install -d -o ikigai-name-console -g ikigai-names -m 0750 /srv/names/domain
+install -d -o ikigai-name-console -g ikigai-names -m 0750 /srv/names/domain/id.example.org
+# The console's own: the history, the lock, a request being saved. The resolver has no need of it.
+install -d -o ikigai-name-console -g ikigai-names -m 0700 /srv/names/console
 # Before the resolver counts names for a domain: its seen/ folder, the resolver's own.
 install -d -o ikigai-name -g ikigai-names -m 0750 /srv/names/domain/id.example.org/seen
+```
+
+Then start the console, add the domain, and only then the resolver, which exits when the folder
+of a domain it serves holds no registry yet:
+
+```sh
+systemctl start ikigai-name-console
+curl -X PUT -H 'content-type: application/json' -d '{"state": "live"}' \
+  http://127.0.0.1:1072/domain/name/id.example.org
+systemctl start ikigai-name-server
 ```
 
 | who | may write | reads |
 |---|---|---|
 | the resolver, `ikigai-name` | `/srv/names/domain/{host}/seen/` and nothing else (`--count-names`) | each domain's `registry.json` and tables, through the group |
-| the console, `ikigai-name-console` | `/srv/names/domain/{host}/` (the registry, its tables and the files prepared beside them), `/srv/names/console/`, `/var/lib/ikigai-name-console/` (its QUIC identity) | the resolver's `seen/` sets, through the group, for a trial's `asked` |
+| the console, `ikigai-name-console` | `/srv/names/domain/{host}/` (the registry, its tables and the files prepared beside them), `/srv/names/console/` (mode 0700: the history is the console's alone), `/var/lib/ikigai-name-console/` (its QUIC identity) | the resolver's `seen/` sets, through the group, for a trial's `asked` |
 | nobody else | nothing here | nothing: files are made with `UMask=0027` |
 
 Both units set `ProtectSystem=strict` with one `ReadWritePaths` each; the file modes above narrow
