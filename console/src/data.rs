@@ -172,6 +172,9 @@ pub(crate) fn plan_json(host: &str, plan: &Plan) -> Value {
         "version": plan.version,
         "undoes": plan.undoes,
         "warnings": plan.warnings,
+        "asked": plan.asked,
+        "asked_count": plan.asked_count,
+        "also": plan.also,
     })
 }
 
@@ -468,6 +471,11 @@ async fn domain_json(inv: &Invocation<'_>, store: &Store, host: &str) -> Result<
         "names": rows.len() - retired,
         "retired": retired,
         "changed": (!changed.is_empty()).then_some(changed),
+        "left": store
+            .left(host)?
+            .into_iter()
+            .map(|(prefix, why)| json!({"prefix": prefix, "why": why}))
+            .collect::<Vec<_>>(),
         "may": {
             "change": inv.capability.satisfies(&format!("{CAP_WRITE}{host}")),
             "operate": inv.capability.satisfies(CAP_OPERATE),
@@ -973,11 +981,13 @@ fn trial(store: Arc<Store>) -> AsyncFnEndpoint {
                         .collect();
                     return page(inv, &View::new("trial").host(&host).arg(&asked.join("&"))).await;
                 }
-                inv.depends_on(history(&host));
+                // Not kept: it reads the tables and the counted names, which change unannounced.
                 let plan = store
                     .trial(&host, &from_pairs(pairs)?)?
                     .map_err(Error::from)?;
-                json_rep(&plan_json(&host, &plan))
+                let bytes = serde_json::to_vec_pretty(&plan_json(&host, &plan))
+                    .map_err(|e| Error::Endpoint(e.to_string()))?;
+                Ok(Representation::new(ReprType::new(JSON), bytes))
             })
         },
     )

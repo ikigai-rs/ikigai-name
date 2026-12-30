@@ -1037,3 +1037,60 @@ fn a_change_of_strategy_keeps_the_table_or_refuses() {
         "updated open\n"
     );
 }
+
+/// The console (`console/`) is what writes a name. The public resolver binds none of its
+/// writes: a Sink or a Delete on a name, on a list of names, or on a domain's history is refused
+/// even with every capability, and the registry and the table are as they were.
+#[test]
+fn the_public_resolver_binds_none_of_the_writes() {
+    let w = world();
+    let (registry, open) = (
+        w.registry.read().unwrap().clone(),
+        w.open.read().unwrap().clone(),
+    );
+    let writes = [
+        "urn:name:namespace:prefix:open:name:gone",
+        "urn:name:namespace:prefix:exact:name:held",
+        "urn:name:namespace:prefix:open:name",
+        "urn:name:domain:name:id.example.org:change",
+        "urn:name:domain:name:id.example.org:change:id:1",
+        "urn:name:domain:name:id.example.org",
+    ];
+    for iri in writes {
+        for verb in [Verb::Sink, Verb::Delete] {
+            let request = Request::new(verb, Iri::parse(iri).unwrap())
+                .with_arg(
+                    "content",
+                    ArgRef::Inline(
+                        br#"{"name":"open/gone","target":"https://x.example/"}"#.to_vec(),
+                    ),
+                )
+                .with_arg("reason", ArgRef::Inline(b"test".to_vec()));
+            let answered = block_on(w.kernel.issue(request, &Capability::root()));
+            assert!(answered.is_err(), "{verb:?} {iri} was answered");
+        }
+    }
+    assert_eq!(*w.registry.read().unwrap(), registry);
+    assert_eq!(*w.open.read().unwrap(), open);
+    assert!(line(&w, "open/gone")
+        .unwrap_err()
+        .to_string()
+        .contains("withdrawn"));
+}
+
+/// Round five, point 4: only writes are refused on a row; asking whether one exists is a read.
+#[test]
+fn exists_on_a_row_is_a_read() {
+    let w = world();
+    let owner = Capability::scoped([admin_scope("exact")]);
+    let ask = |iri: &str| {
+        block_on(
+            w.kernel
+                .issue(Request::new(Verb::Exists, Iri::parse(iri).unwrap()), &owner),
+        )
+    };
+    ask("urn:name:namespace:prefix:exact:name:held").unwrap();
+    let missing = ask("urn:name:namespace:prefix:exact:name:nobody").unwrap_err();
+    assert!(matches!(missing, Error::NotFound(_)), "{missing:?}");
+    ask("urn:name:namespace:prefix:exact:name").unwrap();
+}

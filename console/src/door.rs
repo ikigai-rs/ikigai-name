@@ -225,9 +225,12 @@ pub fn config(at: SocketAddr, name: &str, person: &str) -> Result<EdgeConfig, St
     Ok(config)
 }
 
-/// Watch the registries for an edit made by hand, and cut what shows them.
+/// What [`Store::stamp`] says of one domain's files.
+type Stamp = Vec<(std::path::PathBuf, Option<(std::time::SystemTime, u64)>)>;
+
+/// Watch the registries and their tables for an edit made by hand, and cut what shows them.
 pub async fn watch(kernel: Arc<Kernel>, store: Arc<Store>, every: std::time::Duration) {
-    let look = |store: &Store| -> Vec<(String, Option<std::time::SystemTime>)> {
+    let look = |store: &Store| -> Vec<(String, Stamp)> {
         store
             .hosts()
             .unwrap_or_default()
@@ -249,7 +252,7 @@ pub async fn watch(kernel: Arc<Kernel>, store: Arc<Store>, every: std::time::Dur
             kernel.cut(crate::data::DOMAIN);
         }
         for (host, at) in &now {
-            if !seen.contains(&(host.clone(), *at)) {
+            if !seen.iter().any(|(h, was)| h == host && was == at) {
                 kernel.cut(format!("{}{host}:change", crate::data::DOMAIN_NAME));
             }
         }

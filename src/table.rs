@@ -757,6 +757,7 @@ fn json(value: &serde_json::Value) -> Result<Representation> {
 pub(crate) fn row() -> AsyncFnEndpoint {
     AsyncFnEndpoint::new("table-row", |inv: &Invocation<'_>| -> InvokeFuture<'_> {
         Box::pin(async move {
+            read_only(inv)?;
             let registry = crate::load(inv).await?;
             let (namespace, table) = owned(inv, &registry).await?;
             let name = inv
@@ -793,10 +794,25 @@ pub(crate) fn row() -> AsyncFnEndpoint {
     )
 }
 
+/// The resolver only reads a table: a change to a row is the console's (`console/`), and any
+/// other verb here is refused rather than answered as a read.
+fn read_only(inv: &Invocation<'_>) -> Result<()> {
+    match inv.request.verb {
+        Verb::Source | Verb::Meta | Verb::Exists => Ok(()),
+        verb => Err(Error::Unsupported {
+            verb: Some(verb),
+            detail: "name: this server only reads a table of names; change a row with the \
+                     names console"
+                .into(),
+        }),
+    }
+}
+
 /// [`ROWS_TEMPLATE`]: every row, for the namespace's owner.
 pub(crate) fn rows() -> AsyncFnEndpoint {
     AsyncFnEndpoint::new("table-rows", |inv: &Invocation<'_>| -> InvokeFuture<'_> {
         Box::pin(async move {
+            read_only(inv)?;
             let registry = crate::load(inv).await?;
             let (_, table) = owned(inv, &registry).await?;
             let names: Vec<&str> = table.order.iter().map(String::as_str).collect();

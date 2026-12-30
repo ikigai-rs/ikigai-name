@@ -2,6 +2,51 @@
 
 ## Unreleased (0.11.0)
 
+- **The console changes names that are rows of a table** (ledger #5414): a name below a
+  redirect entry with a `urn:file:` table is read, changed, tried, retired and undone
+  through the same addresses and history as a name that is an entry of its own. A changed table
+  is prepared beside itself, recorded, compared and renamed before the registry; a crash between
+  the record and the rename is finished, or undone when a file was edited meanwhile, at the next
+  start. The history of a table's names starts at this upgrade; an older console leaves the table
+  alone again and ignores `*.next.*` files beside it. The export does not carry a table's rows
+  yet: it is the registry and the history.
+- Whatever happens, a changed row has its record: a rename that fails part way, or a crash after
+  the first rename and a hand edit before the restart, keeps the record of what changed, and
+  says in `unsaved` what did not. The hand edit stands. A request lists its files in
+  `console/{host}/saving.json` until they are renamed. The history keeps `unsaved` once, on the
+  request's last change; the API fills it in on every change of the request, and the history
+  and change pages say it in words.
+- A `saving.json` that is cut short, empty, not JSON, another domain's, of another change, or a
+  folder is set aside as `saving.json.damaged` at the start: the record of the last request is
+  kept, each file that still holds what the request read is finished, a hand edit stands, and the
+  console says that which files were renamed is not known. Later writes are not refused for it.
+- A save that fails before any rename takes its record out of the history before it deletes its
+  prepared files, so a kill between the two never leaves a record of a change that never
+  happened. A save that fails part way does the same. Recovery deletes only the prepared files its
+  request names, and leaves any other alone.
+- A file edited by hand after a crash, when its own rename had already happened, keeps the record
+  of what the request changed in it: the names in it were answering with the new target.
+- `Exists` on a row of a table is answered as a read; only writes are refused.
+- **Going back to an older console:** first let this one finish an interrupted save (start it
+  once, and see that `console/{host}/saving.json` is gone). An older console does not read the
+  list of files, so it would not finish a table renamed part way, and would not know which
+  names of the request were saved.
+- The console follows no link to a table, as the resolver does not, and shows such a table as
+  left alone; prepared tables are found beside the registry's own name, link or not.
+- A table is checked once for each content, as the registry is: with 20,000 rows, a question
+  about a name outside the table went from 13.6 ms to 0.10 ms (release build on one macOS machine,
+  `cost_of_a_name_beside_a_table_of_twenty_thousand_rows`).
+- Moving names from entries to a table changes the answers below a name: an entry answers for
+  everything under it and a row only for itself (`id/ann/cv` 303 becomes 404; below a retired
+  name, 410 becomes 404).
+- The table faces of the resolver (`urn:name:namespace:prefix:{prefix}:name[:{name}]`) refuse
+  every verb but a read; before, a Sink or a Delete was answered as a read. The public resolver
+  binds none of the console's writes, and a test says so.
+- The console's trial answers `asked`: the names already counted in the domain's `seen/`
+  (`--count-names`) that the change would answer differently, a row for itself and an entry
+  for every name below it too, the first 100 of them with `asked_count` for all, and a warning
+  in words. A name people asked for that answered 404 is not counted yet (ledger #5464). It
+  reads the sets as they are and records nothing.
 - **Domains as data** (ledger #5413): `--domains FILE` names a domain set under `--root`
   (`urn:name:domain`, `urn:name:domain:name:{host}`; states `waiting`, `live`,
   `suspended`, `left`, each with `since`). The server reads it every 2 seconds, uncached
