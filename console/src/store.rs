@@ -658,18 +658,91 @@ impl Leaf {
 
 /// The file a table IRI names in a domain's folder, when it is one this console may write: a
 /// `urn:file:` path that stays inside the folder.
-///
-/// A `.` part names the folder it is in, so `urn:file:id.json` and `urn:file:./id.json` are one
-/// file, and one path here.
 fn table_file(iri: &str) -> Option<PathBuf> {
-    let rest = iri.strip_prefix("urn:file:")?;
-    let fine = !rest.is_empty()
-        && !rest.starts_with('/')
-        && rest
-            .split('/')
-            .all(|part| !part.is_empty() && part != ".." && !part.contains('\\'));
-    let path: PathBuf = rest.split('/').filter(|part| *part != ".").collect();
-    (fine && path.components().next().is_some()).then_some(path)
+    table_spelling(iri).ok().flatten()
+}
+
+/// The file a table IRI names, by the rules the resolver's file endpoint keeps: `Ok(None)` for
+/// an IRI that is no `urn:file:` path, and the reason when the resolver would refuse the
+/// spelling (a `.` or empty part, `..`, an absolute path, or a name not percent-encoded as the
+/// endpoint spells it: `café.json` is `caf%C3%A9.json`). The console never writes a table the
+/// resolver refuses to read.
+fn table_spelling(iri: &str) -> Result<Option<PathBuf>, String> {
+    let Some(rest) = iri.strip_prefix("urn:file:") else {
+        return Ok(None);
+    };
+    let refuse = |why: &str| {
+        Err(format!(
+            "its table `{iri}` {why}, so the resolver refuses it"
+        ))
+    };
+    if rest.is_empty() || rest.starts_with('/') {
+        return refuse("is not a path relative to the domain's folder");
+    }
+    let Some(decoded) = decode_path(rest) else {
+        return refuse("has a percent escape that is not UTF-8");
+    };
+    if decoded.split('/').any(|part| {
+        part.is_empty() || part == "." || part == ".." || part.contains(['\\', '\0', ':'])
+    }) {
+        return refuse("is not a canonical spelling (no `.`, `..` or empty part)");
+    }
+    if encode_path(&decoded) != rest {
+        return refuse(&format!(
+            "is not spelled as the resolver spells it: `urn:file:{}`",
+            encode_path(&decoded)
+        ));
+    }
+    Ok(Some(PathBuf::from(decoded)))
+}
+
+/// A path as the file endpoint spells it: unreserved ASCII and `/` literal, every other byte an
+/// uppercase percent escape (`ikigai_fs::encode_file_path`).
+fn encode_path(path: &str) -> String {
+    let mut out = String::new();
+    for byte in path.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~/".contains(&byte) {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn decode_path(path: &str) -> Option<String> {
+    let mut out = Vec::new();
+    let mut bytes = path.bytes();
+    while let Some(byte) = bytes.next() {
+        if byte == b'%' {
+            let hi = bytes.next().and_then(|b| char::from(b).to_digit(16))?;
+            let lo = bytes.next().and_then(|b| char::from(b).to_digit(16))?;
+            out.push((hi * 16 + lo) as u8);
+        } else {
+            out.push(byte);
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// The first part of `file`, below `dir`, whose name on disk is spelled otherwise: a volume
+/// that folds case or normalization opens `N.json` for `n.json`, and the resolver refuses it.
+fn misspelled(dir: &Path, file: &Path) -> Option<PathBuf> {
+    let mut at = dir.to_path_buf();
+    let mut shown = PathBuf::new();
+    for part in file.components() {
+        let name = part.as_os_str();
+        shown.push(name);
+        let Ok(listed) = fs::read_dir(&at) else {
+            return None;
+        };
+        let exact = listed.flatten().any(|e| e.file_name() == name);
+        if !exact && at.join(name).exists() {
+            return Some(shown);
+        }
+        at.push(name);
+    }
+    None
 }
 
 /// The first part of `file`, below `dir`, that is a link, if one is.
@@ -1537,11 +1610,19 @@ impl Store {
         let dir = dir.parent().unwrap_or(Path::new("."));
         let entries = read.value["namespaces"].as_array().into_iter().flatten();
         for entry in entries {
-            let (Some(prefix), Some(file)) = (
-                entry["prefix"].as_str(),
-                entry["table"].as_str().and_then(table_file),
-            ) else {
+            let Some(prefix) = entry["prefix"].as_str() else {
                 continue;
+            };
+            let file = match entry["table"].as_str().map(table_spelling) {
+                Some(Ok(Some(file))) => file,
+                Some(Err(why))
+                    if entry["strategy"] == "redirect"
+                        && read.registry.lookup(prefix).is_some() =>
+                {
+                    left.push((prefix.to_string(), why));
+                    continue;
+                }
+                _ => continue,
             };
             let Some(namespace) = read.registry.lookup(prefix).filter(|n| n.prefix == prefix)
             else {
@@ -1560,6 +1641,18 @@ impl Store {
                         "{} is a link, and the resolver follows no link, so this table is not \
                          changed here",
                         link.display()
+                    ),
+                ));
+                continue;
+            }
+            if let Some(part) = misspelled(dir, &file) {
+                left.push((
+                    prefix.to_string(),
+                    format!(
+                        "{} is not the name's spelling on disk (the volume folds case or \
+                         normalization), and the resolver refuses it, so this table is not \
+                         changed here",
+                        part.display()
                     ),
                 ));
                 continue;

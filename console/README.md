@@ -113,6 +113,12 @@ The console follows no link, as the resolver does not: a table that is a link, o
 through a linked folder, is left alone and shown so. A table is found, prepared and recovered
 beside the registry's own name, `DIR/domain/{host}/registry.json`, even when that is a link.
 
+A table is changed only when the resolver reads it under the spelling its entry gives, and is left
+alone and shown so otherwise: a path with a `.` or empty part (`urn:file:./id.json`,
+`urn:file:a/./t.json`), a name not percent-encoded as the resolver spells it
+(`urn:file:café.json` for `urn:file:caf%C3%A9.json`), or, on a volume that folds case, a name
+spelled otherwise than on disk (`urn:file:N.json` for `n.json`).
+
 **Moving names from entries to a table.** Stop the console, replace the entries `id/ann`,
 `id/bob`, … with one entry `id` naming a table, and write the table with one row per name, each
 saying what its entry said: the same `target` and the same `status` (a row with no status answers

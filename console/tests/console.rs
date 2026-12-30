@@ -1663,8 +1663,7 @@ fn two_entries_that_name_one_table_share_one_file_and_say_so() {
     let mut value: Value = serde_json::from_slice(&std::fs::read(&registry).unwrap()).unwrap();
     value["namespaces"].as_array_mut().unwrap().push(json!({
         "prefix": "alt", "owner": "urn:cap:name:admin:alt", "strategy": "redirect",
-        "names": "exact", "table": "urn:file:./id.names.json"}));
-    // Spelled another way, and the same file: compared by the path it names.
+        "names": "exact", "table": "urn:file:id.names.json"}));
     std::fs::write(&registry, value.to_string()).unwrap();
     let plan = store
         .trial(HOST, &point("id/ann", "https://example.org/t"))
@@ -1899,6 +1898,74 @@ fn a_trial_counts_every_name_asked_for_and_lists_the_first_hundred() {
         "{:?}",
         plan.warnings
     );
+}
+
+#[test]
+fn a_table_the_resolver_refuses_to_spell_is_left_alone_and_never_written() {
+    let dir = dir();
+    let (store, _, table) = tabled(&dir);
+    let folder = table.parent().unwrap().to_path_buf();
+    let registry = folder.join("registry.json");
+    std::fs::create_dir_all(folder.join("a")).unwrap();
+    let rows = std::fs::read(&table).unwrap();
+    let spell = |iri: &str, file: &std::path::Path| {
+        let mut value: Value = serde_json::from_slice(&std::fs::read(&registry).unwrap()).unwrap();
+        value["namespaces"][0]["table"] = json!(iri);
+        std::fs::write(&registry, value.to_string()).unwrap();
+        std::fs::write(file, &rows).unwrap();
+    };
+    let mut cases = vec![
+        (
+            "urn:file:./id.names.json",
+            folder.join("id.names.json"),
+            "canonical",
+        ),
+        (
+            "urn:file:a/./t.json",
+            folder.join("a").join("t.json"),
+            "canonical",
+        ),
+        (
+            "urn:file:a//t.json",
+            folder.join("a").join("t.json"),
+            "canonical",
+        ),
+        (
+            "urn:file:café.json",
+            folder.join("café.json"),
+            "urn:file:caf%C3%A9.json",
+        ),
+        (
+            "urn:file:caf%c3%a9.json",
+            folder.join("café.json"),
+            "urn:file:caf%C3%A9.json",
+        ),
+    ];
+    // A volume that folds case opens `N.json` for `n.json`, and the resolver refuses it.
+    std::fs::write(folder.join("n.json"), b"{}").unwrap();
+    if folder.join("N.json").exists() {
+        cases.push(("urn:file:N.json", folder.join("n.json"), "spelling on disk"));
+    }
+    for (iri, file, why) in cases {
+        spell(iri, &file);
+        let before = std::fs::read(&file).unwrap();
+        let left = store.left(HOST).unwrap();
+        assert_eq!(left.len(), 1, "{iri}: {left:?}");
+        assert_eq!(left[0].0, "id", "{iri}");
+        assert!(left[0].1.contains(why), "{iri}: {left:?}");
+        assert!(!left[0].1.contains(&*folder.to_string_lossy()), "{left:?}");
+        store
+            .commit(HOST, &[point("id/ann", "https://example.org/x")], AT, "t")
+            .unwrap_err();
+        assert_eq!(std::fs::read(&file).unwrap(), before, "{iri}");
+    }
+    // Spelled as the resolver spells it, the same file is changed.
+    spell("urn:file:caf%C3%A9.json", &folder.join("café.json"));
+    let left = store.left(HOST).unwrap();
+    assert!(left.is_empty(), "{left:?}");
+    store
+        .commit(HOST, &[point("id/ann", "https://example.org/x")], AT, "t")
+        .unwrap();
 }
 
 #[cfg(unix)]
