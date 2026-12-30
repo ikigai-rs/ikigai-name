@@ -2,6 +2,9 @@
 
 ## Unreleased (0.11.0)
 
+- **Rust 1.89 is the minimum** (was 1.88), for `ikigai-name` and the console both: the
+  console's QUIC door takes `ikigai-quic`, which brings in `ikigai-resolve`, and that declares
+  1.89. The workspace is checked as one, so the crate's promise rises with it.
 - **The console takes callers on other machines** (ledger #5415): `--quic ADDR --clients FILE`
   opens a QUIC door where each caller is known by its pinned client certificate and holds the
   domains its entry lists, to read or to change, one by one. A domain it does not hold answers
