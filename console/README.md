@@ -35,7 +35,7 @@ The API is the same resources the pages show. A browser gets a page; a program g
 | `/domain/name/{host}/namespace/prefix/{prefix}/name/{name}` | GET, PUT, DELETE | one name; DELETE takes its reason as `?reason=` |
 | `/domain/name/{host}/change` | GET, POST | the history, newest first, `?name=` for one name; POST makes one change, or a list that is made whole or not at all |
 | `/domain/name/{host}/change/id/{id}` | GET | one change |
-| `/domain/name/{host}/trial` | GET | what a change would do; writes nothing. `asked` lists the names people already asked for (the resolver's `seen/` sets, kept with `--count-names`) that would answer differently: the first 100, and all of them counted in `asked_count`. A name people asked for that answered 404 is not among them yet (#5464) |
+| `/domain/name/{host}/trial` | GET | what a change would do; writes nothing. `asked` lists the names people already asked for (the resolver's `seen/` sets, kept with `--count-names`) that would answer differently: the first 100, and all of them counted in `asked_count`. A name people asked for that answered 404 is not among them yet (ledger #5464) |
 | `/domain/name/{host}/resolution` | GET | what the resolver answers for a name once the domain is live |
 | `/domain/name/{host}/setup` | GET | what is done and what is missing |
 | `/domain/name/{host}/export` | GET | the registry and the whole history |
@@ -107,7 +107,18 @@ renamed, or is finished now, keeps its record, and that record says in `unsaved`
 the request were not saved. If nothing was renamed, the request is removed from the history. A
 rename that fails part way while the console runs is settled the same way, and the request is
 answered with an error that names what did not change. An edit of a table by hand gets the row a
-new version, as an edit of the registry does.
+new version, as an edit of the registry does. The history keeps `unsaved` once, on the request's
+last change; the API gives it on every change of the request, and the history and change pages
+say which names were not changed.
+
+A save that fails before any rename takes its record out of the history first and deletes its
+prepared files second. Recovery deletes only the prepared files its request names. A
+`saving.json` that is cut short, empty, not JSON, another domain's, of another change or a folder
+says nothing true: at the start it is set aside as `saving.json.damaged`, the last request's
+record is kept as it is, each file that still holds what the request read is finished, an edit by
+hand stands, and the console says on its standard error that which files were renamed is not
+known. Before going back to an older console, start this one once so that an interrupted save is
+finished and `saving.json` is gone: an older console does not read it.
 
 Each file is compared again just before its own rename, so an edit by hand made while a save is
 renaming its other files stands, and is settled as a rename that failed. A window of microseconds

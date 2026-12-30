@@ -13,7 +13,22 @@
 - Whatever happens, a changed row has its record: a rename that fails part way, or a crash after
   the first rename and a hand edit before the restart, keeps the record of what changed, and
   says in `unsaved` what did not. The hand edit stands. A request lists its files in
-  `console/{host}/saving.json` until they are renamed.
+  `console/{host}/saving.json` until they are renamed. The history keeps `unsaved` once, on the
+  request's last change; the API fills it in on every change of the request, and the history
+  and change pages say it in words.
+- A `saving.json` that is cut short, empty, not JSON, another domain's, of another change, or a
+  folder is set aside as `saving.json.damaged` at the start: the record of the last request is
+  kept, each file that still holds what the request read is finished, a hand edit stands, and the
+  console says that which files were renamed is not known. Later writes are not refused for it.
+- A save that fails before any rename takes its record out of the history before it deletes its
+  prepared files, so a kill between the two never leaves a record of a change that never
+  happened. Recovery deletes only the prepared files its request names, and leaves any other
+  alone.
+- `Exists` on a row of a table is answered as a read; only writes are refused.
+- **Going back to an older console:** first let this one finish an interrupted save (start it
+  once, and see that `console/{host}/saving.json` is gone). An older console does not read the
+  list of files, so it would not finish a table renamed part way, and would not know which
+  names of the request were saved.
 - The console follows no link to a table, as the resolver does not, and shows such a table as
   left alone; prepared tables are found beside the registry's own name, link or not.
 - A table is checked once for each content, as the registry is: with 20,000 rows, a question
@@ -28,8 +43,8 @@
 - The console's trial answers `asked`: the names already counted in the domain's `seen/`
   (`--count-names`) that the change would answer differently, a row for itself and an entry
   for every name below it too, the first 100 of them with `asked_count` for all, and a warning
-  in words. A name people asked for that answered 404 is not counted yet (#5464). It reads the sets as they are and
-  records nothing.
+  in words. A name people asked for that answered 404 is not counted yet (ledger #5464). It
+  reads the sets as they are and records nothing.
 - **Domains as data** (ledger #5413): `--domains FILE` names a domain set under `--root`
   (`urn:name:domain`, `urn:name:domain:name:{host}`; states `waiting`, `live`,
   `suspended`, `left`, each with `since`). The server reads it every 2 seconds, uncached

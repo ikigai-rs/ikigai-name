@@ -2633,3 +2633,30 @@ async fn what_was_not_saved_is_kept_once_and_said_on_the_history_and_change_page
     assert_eq!(code, 200, "{answer}");
     assert!(answer.contains("\"unsaved\""), "{answer}");
 }
+
+#[test]
+fn a_table_under_a_delegation_head_is_left_alone_and_never_written() {
+    let dir = dir();
+    let (store, _, table) = tabled(&dir);
+    let registry = dir.0.join("domain").join(HOST).join("registry.json");
+    let pin = "ed25519:3b6a27bcceb6a42d62a3a8d02a6f0d73653215771de243a63ac048a18b59da29";
+    let mut value: Value = serde_json::from_slice(&std::fs::read(&registry).unwrap()).unwrap();
+    value["namespaces"][0]["recovery"] = json!(pin);
+    value["namespaces"][0]["head"] = json!({
+        "seq": 2, "digest": format!("sha256:{}", "ab".repeat(32)),
+        "resolver": "https://new.example/", "recovery": pin});
+    std::fs::write(&registry, value.to_string()).unwrap();
+    // The resolver answers from the head, so the table is said to be left alone.
+    Registry::from_json(&std::fs::read(&registry).unwrap()).unwrap();
+    let left = store.left(HOST).unwrap();
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert_eq!(left[0].0, "id");
+    assert!(left[0].1.contains("delegation head"), "{left:?}");
+    let old = std::fs::read(&table).unwrap();
+    store
+        .commit(HOST, &[point("id/ann", "https://example.org/x")], AT, "t")
+        .unwrap_err();
+    assert_eq!(std::fs::read(&table).unwrap(), old);
+    assert!(store.changes(HOST).unwrap().is_empty());
+    assert!(left_behind(&dir).is_empty(), "{:?}", left_behind(&dir));
+}
