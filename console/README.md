@@ -185,7 +185,10 @@ owner only; a caller pins `cert.pem`. The operator lists each caller:
   a `received` the caller sends is not believed.
 - The file is read at every handshake and every new connection, and a connection lives five
   minutes at most, so a caller removed, or a domain taken from it, holds nothing longer than that.
-  A file that cannot be read lets nobody in, and the console refuses to start on one.
+  A file that cannot be read lets nobody in, and the console refuses to start on one. So does
+  one fault anywhere in it: a single certificate file missing or unreadable, a name or a
+  certificate listed twice, shuts out every caller, not only the one it names, until it is
+  mended. The console says why on its standard error at each refused connection.
 
 **The seam for other ways in.** `remote::grants` (in [`src/remote.rs`](src/remote.rs)) turns
 who is asking into what they may do, and `door::operator` does the same for this machine. Signed

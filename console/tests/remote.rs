@@ -223,6 +223,29 @@ fn the_resolver_answers_a_change_made_through_the_console() {
         stream.read_to_string(&mut answer).ok()?;
         Some(answer)
     };
+    // A name only this test's folder holds, so the process that answers on the port is known to
+    // be this test's resolver: a port picked and released may be taken by another program first.
+    let nonce = format!(
+        "{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let marker = format!(r#"{{"target":"https://example.org/{nonce}"}}"#);
+    let put = raw(
+        running.http,
+        &format!(
+            "PUT /domain/name/{HOST}/namespace/prefix/id/name/here HTTP/1.1\r\nHost: {}\r\n\
+             Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{marker}",
+            running.http,
+            marker.len()
+        ),
+    )
+    .unwrap();
+    assert!(put.starts_with("HTTP/1.1 200"), "{put}");
+    let ours = format!("location: https://example.org/{nonce}\r\n");
     let mut resolver = None;
     for _ in 0..8 {
         let at = free();
@@ -236,8 +259,16 @@ fn the_resolver_answers_a_change_made_through_the_console() {
             .unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
         loop {
-            if raw(at, "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").is_some() {
-                resolver = Some((child, at));
+            let asked =
+                format!("GET /id/here HTTP/1.1\r\nHost: {HOST}\r\nConnection: close\r\n\r\n");
+            if let Some(answer) = raw(at, &asked) {
+                if answer.to_ascii_lowercase().contains(&ours) {
+                    resolver = Some((child, at));
+                    break;
+                }
+                // Somebody else's program took the port: try another.
+                let _ = child.kill();
+                let _ = child.wait();
                 break;
             }
             if child.try_wait().unwrap().is_some() || std::time::Instant::now() > deadline {
