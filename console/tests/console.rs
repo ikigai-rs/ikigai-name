@@ -2364,3 +2364,230 @@ fn a_damaged_saving_json_after_a_crash_and_a_hand_edit_says_what_is_not_known() 
         );
     }
 }
+
+#[test]
+fn recovery_a_typo_in_the_registry_corrected_later() {
+    let dir = dir();
+    let table = killed_before_the_first_rename(&dir);
+    let registry = dir.0.join("domain").join(HOST).join("registry.json");
+    let read = std::fs::read(&registry).unwrap();
+    // A typo by hand while the console is stopped: the registry is not JSON at the start.
+    std::fs::write(&registry, &read[..read.len() - 2]).unwrap();
+    let (store, _) = over(&dir);
+    // The table still held what the request read, so its change is finished and kept; the
+    // registry keeps the typo, and the record says doc/a was not saved.
+    assert_eq!(table_rows(&table)[0]["target"], "https://example.org/new");
+    assert_eq!(std::fs::read(&registry).unwrap(), &read[..read.len() - 2]);
+    let changes = store.changes(HOST).unwrap();
+    let names: Vec<&str> = changes.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["id/ann"], "{changes:?}");
+    assert_eq!(changes[0].unsaved, ["doc/a"]);
+    assert!(left_behind(&dir).is_empty(), "{:?}", left_behind(&dir));
+    drop(store);
+    // Corrected later: the next start has nothing to finish, and the record stands.
+    std::fs::write(&registry, &read).unwrap();
+    let (store, _) = over(&dir);
+    assert_eq!(store.changes(HOST).unwrap(), changes);
+    assert_eq!(store.row(HOST, "id/ann").unwrap().version, "1");
+    assert!(left_behind(&dir).is_empty(), "{:?}", left_behind(&dir));
+}
+
+#[test]
+fn recovery_a_start_with_a_relative_folder_and_then_an_absolute_one() {
+    let dir = dir();
+    // The same folder, named from where the tests run.
+    let here = std::env::current_dir().unwrap();
+    let up = "../".repeat(here.components().count() - 1);
+    let relative = PathBuf::from(format!(
+        "{up}{}",
+        dir.0.strip_prefix("/").unwrap().display()
+    ));
+    assert!(relative.is_relative());
+    let at = dir.0.join("domain").join(HOST);
+    let registry = at.join("registry.json");
+    let table = at.join("id.names.json");
+    drop(tabled(&dir));
+    let old_registry = std::fs::read(&registry).unwrap();
+    let store = Store::open(&relative).unwrap();
+    ikigai_name_console::store::before_rename(0, || panic!("killed"));
+    let both = [
+        point("id/ann", "https://example.org/new"),
+        point("doc/a", "https://example.org/b"),
+    ];
+    let killed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        store.commit(HOST, &both, AT, "t")
+    }));
+    assert!(killed.is_err());
+    drop(store);
+    let saving: Value = serde_json::from_slice(
+        &std::fs::read(dir.0.join("console").join(HOST).join("saving.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(saving["files"][0][0], "id.names.json", "{saving}");
+    // A hand edit, and a start from the absolute name of the same folder.
+    let hand = String::from_utf8(old_registry)
+        .unwrap()
+        .replace("example.org/a", "example.org/hand");
+    std::fs::write(&registry, &hand).unwrap();
+    let store = Store::open(&dir.0).unwrap();
+    assert_eq!(table_rows(&table)[0]["target"], "https://example.org/new");
+    assert_eq!(std::fs::read_to_string(&registry).unwrap(), hand);
+    let changes = store.changes(HOST).unwrap();
+    let names: Vec<&str> = changes.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["id/ann"], "{changes:?}");
+    assert_eq!(changes[0].unsaved, ["doc/a"]);
+    assert!(left_behind(&dir).is_empty(), "{:?}", left_behind(&dir));
+}
+
+#[test]
+fn recovery_a_kill_after_an_edited_files_prepared_copy_is_deleted() {
+    let dir = dir();
+    let (store, _, table) = tabled(&dir);
+    let registry = dir.0.join("domain").join(HOST).join("registry.json");
+    // The table is renamed; the registry is edited by hand before its own rename, so its
+    // prepared copy is deleted; and the console is killed just then, before the record is
+    // corrected.
+    let hand = std::fs::read_to_string(&registry)
+        .unwrap()
+        .replace("example.org/a", "example.org/hand");
+    let (path, edit) = (registry.clone(), hand.clone());
+    ikigai_name_console::store::before_rename(1, move || std::fs::write(path, edit).unwrap());
+    ikigai_name_console::store::after_unprepare(|| panic!("killed"));
+    let both = [
+        point("id/ann", "https://example.org/new"),
+        point("doc/a", "https://example.org/b"),
+    ];
+    let killed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        store.commit(HOST, &both, AT, "t")
+    }));
+    assert!(killed.is_err());
+    drop(store);
+    let (store, _) = over(&dir);
+    assert_eq!(table_rows(&table)[0]["target"], "https://example.org/new");
+    assert_eq!(std::fs::read_to_string(&registry).unwrap(), hand);
+    let changes = store.changes(HOST).unwrap();
+    let names: Vec<&str> = changes.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["id/ann"], "{changes:?}");
+    assert_eq!(changes[0].unsaved, ["doc/a"]);
+    assert!(left_behind(&dir).is_empty(), "{:?}", left_behind(&dir));
+}
+
+#[test]
+fn recovery_a_domain_folder_reached_through_a_link() {
+    let dir = dir();
+    // The domain's folder is a link to a folder elsewhere.
+    let real = dir.0.join("elsewhere");
+    std::fs::create_dir_all(dir.0.join("domain")).unwrap();
+    std::fs::create_dir_all(&real).unwrap();
+    std::os::unix::fs::symlink(&real, dir.0.join("domain").join(HOST)).unwrap();
+    let table = killed_before_the_first_rename(&dir);
+    assert!(real
+        .join("id.names.json.next.2.".to_string() + &digest12(&std::fs::read(&table).unwrap()))
+        .exists());
+    let (store, _) = over(&dir);
+    // Nothing was edited: the request is finished whole.
+    assert_eq!(table_rows(&table)[0]["target"], "https://example.org/new");
+    assert_eq!(store.row(HOST, "doc/a").unwrap().version, "2");
+    let changes = store.changes(HOST).unwrap();
+    assert_eq!(changes.len(), 2, "{changes:?}");
+    assert!(changes.iter().all(|c| c.unsaved.is_empty()), "{changes:?}");
+    let left: Vec<_> = std::fs::read_dir(&real)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.contains(".next."))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+}
+
+#[test]
+fn recovery_a_table_folder_that_cannot_be_read() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = dir();
+    let (store, _, table) = tabled(&dir);
+    let folder = table.parent().unwrap().to_path_buf();
+    let registry = folder.join("registry.json");
+    // A second table, in a folder of its own.
+    let mut value: Value = serde_json::from_slice(&std::fs::read(&registry).unwrap()).unwrap();
+    value["namespaces"].as_array_mut().unwrap().push(json!({
+        "prefix": "two", "owner": "urn:cap:name:admin:two", "strategy": "redirect",
+        "names": "exact", "table": "urn:file:sub/two.names.json"}));
+    std::fs::write(&registry, value.to_string()).unwrap();
+    let sub = folder.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(
+        sub.join("two.names.json"),
+        json!({"rows": [{"name": "x", "target": "https://example.org/x"}]}).to_string(),
+    )
+    .unwrap();
+    drop(store);
+    let (store, _) = over(&dir);
+    ikigai_name_console::store::before_rename(0, || panic!("killed"));
+    let all = [
+        point("id/ann", "https://example.org/new"),
+        point("two/x", "https://example.org/y"),
+        point("doc/a", "https://example.org/b"),
+    ];
+    let killed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        store.commit(HOST, &all, AT, "t")
+    }));
+    assert!(killed.is_err());
+    drop(store);
+    std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let opened = Store::open(&dir.0);
+    std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let store = opened.unwrap();
+    // The other table and the registry are finished; the table that could not be read is not,
+    // and the record says so.
+    assert_eq!(table_rows(&table)[0]["target"], "https://example.org/new");
+    let rows: Value =
+        serde_json::from_slice(&std::fs::read(sub.join("two.names.json")).unwrap()).unwrap();
+    assert_eq!(rows["rows"][0]["target"], "https://example.org/x");
+    let changes = store.changes(HOST).unwrap();
+    let names: Vec<&str> = changes.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["id/ann", "doc/a"], "{changes:?}");
+    assert_eq!(changes[0].unsaved, ["two/x"]);
+    assert_eq!(
+        store.row(HOST, "doc/a").unwrap().answer,
+        Answer::Live {
+            target: "https://example.org/b".into(),
+            status: 303,
+        }
+    );
+}
+
+#[test]
+fn recovery_leaves_alone_a_prepared_file_its_request_does_not_name() {
+    let dir = dir();
+    let table = killed_before_the_first_rename(&dir);
+    // A file named as a prepared table of the same change, with another digest: the request
+    // did not prepare it.
+    let stranger = table.with_file_name("id.names.json.next.2.000000000000");
+    std::fs::write(&stranger, r#"{"rows": []}"#).unwrap();
+    let (store, _) = over(&dir);
+    assert!(stranger.exists());
+    assert_eq!(table_rows(&table)[0]["target"], "https://example.org/new");
+    assert_eq!(store.changes(HOST).unwrap().len(), 2);
+}
+
+#[test]
+fn recovery_a_rename_that_fails_is_settled_and_the_record_says_so() {
+    let dir = dir();
+    let table = killed_before_the_first_rename(&dir);
+    let old_table = std::fs::read(&table).unwrap();
+    // The table's rename fails during recovery, as on a file made immutable.
+    ikigai_name_console::store::fail_rename_at(Some(usize::MAX));
+    let (store, _) = over(&dir);
+    assert_eq!(std::fs::read(&table).unwrap(), old_table);
+    assert_eq!(
+        store.row(HOST, "doc/a").unwrap().answer,
+        Answer::Live {
+            target: "https://example.org/b".into(),
+            status: 303,
+        }
+    );
+    let changes = store.changes(HOST).unwrap();
+    let names: Vec<&str> = changes.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["doc/a"], "{changes:?}");
+    assert_eq!(changes[0].unsaved, ["id/ann"]);
+    assert!(left_behind(&dir).is_empty(), "{:?}", left_behind(&dir));
+}

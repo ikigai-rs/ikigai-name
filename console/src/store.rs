@@ -168,8 +168,8 @@ fn run_hook(cell: &'static HookCell) {
     }
 }
 
-/// For tests: `then` runs once in the next save on this thread that fails before any rename,
-/// just after its prepared files are deleted, as a kill then.
+/// For tests: `then` runs once in the next save on this thread that fails, just after the
+/// prepared files it did not rename are deleted, as a kill then.
 #[doc(hidden)]
 pub fn after_unprepare(then: impl FnOnce() + 'static) {
     AFTER_UNPREPARE.with(|b| *b.borrow_mut() = Some(Box::new(then)));
@@ -1548,20 +1548,23 @@ impl Store {
         // file is deleted.
         if let Some(saving) = saving.as_ref().filter(|s| !s.digests.is_empty()) {
             let mut done: Vec<PathBuf> = Vec::new();
+            // The prepared files this request names; any other is left alone.
+            let mut named: Vec<PathBuf> = Vec::new();
             for ((rel, _), (before, after)) in saving.files.iter().zip(&saving.digests) {
                 let into = self.located(host, rel);
                 if rel != Path::new(REGISTRY) && linked(&dir, rel).is_some() {
                     continue;
                 }
+                let next = if rel == Path::new(REGISTRY) {
+                    into.with_file_name(format!("{PENDING}{last}.{before}"))
+                } else {
+                    pending_of(&into, last, before)
+                };
+                named.push(next.clone());
                 let held = now(&into);
                 if held == *after {
                     done.push(into);
                 } else if held == *before {
-                    let next = if rel == Path::new(REGISTRY) {
-                        into.with_file_name(format!("{PENDING}{last}.{before}"))
-                    } else {
-                        pending_of(&into, last, before)
-                    };
                     // Renamed only when this request prepared it; a failed rename is settled.
                     if next.exists() && rename_file(&next, &into, usize::MAX).is_ok() {
                         let _ = sync_dir(into.parent().unwrap_or(Path::new(".")));
@@ -1572,7 +1575,7 @@ impl Store {
             if done.len() < saving.files.len() {
                 self.settle(host, past.before, &request(), saving, &done)?;
             }
-            for (next, ..) in ours.iter().chain(&stale) {
+            for next in named.iter().chain(stale.iter().map(|(next, ..)| next)) {
                 let _ = fs::remove_file(next);
             }
             return match fs::remove_file(&manifest) {
@@ -2434,6 +2437,7 @@ impl Store {
                 for (_, _, next, ..) in &files[n..] {
                     let _ = fs::remove_file(next);
                 }
+                run_hook(&AFTER_UNPREPARE);
                 let settled = self.settle(host, book.past.good, made, saving, &done);
                 if settled.is_ok() {
                     let _ = fs::remove_file(&manifest);
