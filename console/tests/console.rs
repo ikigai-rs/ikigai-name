@@ -2725,3 +2725,108 @@ fn a_table_under_a_delegation_head_is_left_alone_and_never_written() {
     assert!(store.changes(HOST).unwrap().is_empty());
     assert!(left_behind(&dir).is_empty(), "{:?}", left_behind(&dir));
 }
+
+/// Every route the door has, read from the code, with every method, as the owner of HOST asking
+/// about OTHER: each answers as it does for a domain nobody added, shows nothing of OTHER, and
+/// changes nothing of it. The screens behind `/part/{view}` are walked from their list too.
+#[tokio::test]
+async fn every_route_in_the_code_keeps_one_domains_caller_out_of_another() {
+    let dir = dir();
+    let (store, kernel) = over(&dir);
+    store
+        .commit(
+            OTHER,
+            &[point("id/secret", "https://example.org/hidden")],
+            AT,
+            "test",
+        )
+        .unwrap();
+    let before = (
+        store.changes(OTHER).unwrap().len(),
+        std::fs::read(dir.0.join("domain").join(OTHER).join("registry.json")).unwrap(),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = listener.local_addr().unwrap();
+    let config = door::config(at, "names", "ann").unwrap();
+    // The grants a caller over QUIC holds for HOST, at the HTTP door.
+    let mine = ikigai_name_console::remote::grants(&ikigai_name_console::remote::Client {
+        name: "ann".into(),
+        certificate: "ann.pem".into(),
+        read: Default::default(),
+        write: [HOST.to_string()].into(),
+    });
+    let mut scopes: Vec<String> = mine.scopes().unwrap().iter().cloned().collect();
+    scopes.push("urn:cap:kernel:listen".into());
+    let cap: ikigai_web::CapFn = Arc::new(move |_| Capability::scoped(scopes.clone()));
+    tokio::spawn(
+        async move { ikigai_web::serve_with_listener(kernel, cap, listener, config).await },
+    );
+    let hex = |s: &str| s.bytes().map(|b| format!("{b:02x}")).collect::<String>();
+    let change = r#"{"name":"id/secret","target":"https://example.org/mine"}"#;
+    let mut walked = 0;
+    for route in door::routes().routes {
+        let pattern = route.pattern.as_str();
+        // Routes that name no domain: the look's files and the shared scripts.
+        if pattern.starts_with("/look/") || pattern.starts_with("/ui/") {
+            continue;
+        }
+        let paths: Vec<(String, String)> = if pattern.contains("{view}") {
+            ikigai_name_console::screen::SCREENS
+                .iter()
+                .flat_map(|kind| {
+                    [
+                        format!("{kind}~{{host}}"),
+                        format!("{kind}~{{host}}~{}", hex("id/secret")),
+                        format!("{kind}~{{host}}~{}", hex("1")),
+                    ]
+                })
+                .map(|v| {
+                    let p = pattern.replace("{view}", &v);
+                    (
+                        p.replace("{host}", OTHER),
+                        p.replace("{host}", "nobody.example.org"),
+                    )
+                })
+                .collect()
+        } else {
+            let p = pattern
+                .replace("{prefix}", "id")
+                .replace("{+name}", "secret")
+                .replace("{id}", "1");
+            vec![(
+                p.replace("{host}", OTHER),
+                p.replace("{host}", "nobody.example.org"),
+            )]
+        };
+        for (theirs, nobodys) in paths {
+            for method in ["GET", "PUT", "POST", "DELETE"] {
+                let (query, body, headers) = match method {
+                    "DELETE" => ("?reason=mine", "", vec![]),
+                    "GET" => ("?name=id/secret&q=id", "", vec![]),
+                    _ => ("", change, vec![JSON]),
+                };
+                let (code, answer) =
+                    send(at, &format!("{method} {theirs}{query}"), &headers, body).await;
+                let (expected, _) =
+                    send(at, &format!("{method} {nobodys}{query}"), &headers, body).await;
+                assert_eq!(code, expected, "{method} {theirs}: {answer}");
+                assert!(
+                    !answer.contains("hidden") && !answer.contains("id/secret\""),
+                    "{method} {theirs}: {answer}"
+                );
+                if pattern == "/domain" || pattern == "/" {
+                    let named = answer.contains(&format!("\"{OTHER}\""))
+                        || answer.contains(&format!(">{OTHER}<"));
+                    assert!(!named, "{method} {theirs}: {answer}");
+                }
+                walked += 1;
+            }
+        }
+    }
+    assert!(walked > 100, "{walked}");
+    let after = (
+        store.changes(OTHER).unwrap().len(),
+        std::fs::read(dir.0.join("domain").join(OTHER).join("registry.json")).unwrap(),
+    );
+    assert!(before == after, "OTHER changed");
+}
