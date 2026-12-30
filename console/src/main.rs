@@ -93,8 +93,13 @@ async fn run(o: Options) -> Result<(), String> {
         .map_err(|e| format!("{}: {e}", o.listen))?;
     let at = listener.local_addr().map_err(|e| e.to_string())?;
     let config = door::config(at, &look.name, &o.person)?;
-    let cap = door::operator(store.clone(), &o.person);
-    let kernel = Arc::new(kernel(store.clone(), look, o.resolver, system_lookup()));
+    let cap = door::operator(store.clone(), &o.person, &o.resolver);
+    let kernel = Arc::new(kernel(
+        store.clone(),
+        look,
+        o.resolver.clone(),
+        system_lookup(),
+    ));
     tokio::spawn(door::watch(
         kernel.clone(),
         store,
@@ -110,9 +115,9 @@ async fn run(o: Options) -> Result<(), String> {
         let bound = socket.local_addr().map_err(|e| e.to_string())?;
         let fingerprint =
             ikigai_quic::fingerprint_of_pem(&identity.cert_pem).map_err(|e| e.to_string())?;
-        let (kernel, clients) = (kernel.clone(), clients.clone());
+        let (kernel, clients, resolver) = (kernel.clone(), clients.clone(), o.resolver.clone());
         std::thread::spawn(move || {
-            if let Err(e) = remote::serve(kernel, socket, &identity, clients) {
+            if let Err(e) = remote::serve(kernel, socket, &identity, clients, resolver) {
                 eprintln!("ikigai-name-console: the QUIC door stopped: {e}");
                 std::process::exit(1);
             }

@@ -245,6 +245,7 @@ resolver.
 | A page on another site makes the browser at this machine change a name | the HTTP door answers only its own `Host` on loopback, a write must come from its own origin, and `If-Match` is refused | a program on this machine is the operator: it holds every domain |
 | Someone on the network reaches the HTTP door | it refuses to listen on any address but loopback | — |
 | A caller over QUIC reads or changes another's domain | grants are per domain, from the clients file; another domain answers 404, as one nobody added; a test takes the console's routes from the code and tries every one | — |
+| A caller uses the console's DNS to look up another host (one inside this network, say) | asking where a host points is granted host by host: a caller's own domains and the resolver's host, and nothing for a caller with no domains; any other host is refused | the caller learns where its own domains and the resolver point, which DNS tells anybody |
 | A stolen client certificate and key | the operator removes the caller from the clients file: refused at its next connection, and cut off within five minutes | what it changed before; the history names it, and each change can be undone |
 | A caller backdates a change in the history | the time is this program's own on the QUIC door | — |
 | The resolver is taken over | it runs as its own user, and may write only its counts | it may answer wrongly while it runs; the registry is untouched |
@@ -265,11 +266,13 @@ and proof that a domain is yours beyond its DNS address.
 | `urn:cap:name:domain:write:{host}` | change its names |
 | `urn:cap:name:domain:add` | add a domain |
 | `urn:cap:name:domain:operate` | say that the resolver serves it |
-| `urn:cap:name:console:address` | ask DNS where a domain points |
+| `urn:cap:name:console:address:{host}` | ask DNS where one host points |
 
 The local operator holds the first two for each domain by name, never for all of them at once, so
 the rules a signed-in owner will meet are the ones in use now. A caller over QUIC holds the first
-two for the domains listed beside it, and the last.
+two for the domains listed beside it. Each holds the last for each domain it reads and for the
+resolver's host (`--resolver`), which a domain's setup compares them with; a caller with no
+domain holds none.
 
 ## A look of your own
 

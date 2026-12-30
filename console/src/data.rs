@@ -1151,6 +1151,15 @@ fn address(lookup: Lookup) -> AsyncFnEndpoint {
             let lookup = lookup.clone();
             Box::pin(async move {
                 let host = store::host(inv.bindings.get("host").unwrap_or_default())?;
+                // One host at a time, as reading a domain: a caller asks about its own domains
+                // and the resolver's host, and the console's DNS is no tool for any other.
+                let scope = format!("{CAP_ADDRESS}{host}");
+                if !inv.capability.satisfies(&scope) {
+                    return Err(Error::Denied(ikigai_core::Denial::lacking(
+                        format!("you may not ask where {host} points"),
+                        vec![scope],
+                    )));
+                }
                 let mut found = lookup(host).await;
                 found.sort();
                 found.dedup();
@@ -1168,12 +1177,28 @@ fn address(lookup: Lookup) -> AsyncFnEndpoint {
         .action(
             ActionSpec::new(Verb::Source)
                 .summary("the addresses")
-                .requires(CAP_ADDRESS)
+                .requires(format!("{CAP_ADDRESS}*"))
                 .input(host_arg())
                 .output(JSON),
         ),
     )
 }
 
-/// Asking DNS about a host needs this.
-pub const CAP_ADDRESS: &str = "urn:cap:name:console:address";
+/// Asking DNS about a host needs this, followed by the host.
+pub const CAP_ADDRESS: &str = "urn:cap:name:console:address:";
+
+/// The address grants of a caller who reads `hosts`: each of them, and the resolver's host,
+/// which a domain's setup compares them with. A caller who reads no domain asks about nothing.
+pub fn address_grants<'a>(
+    hosts: impl IntoIterator<Item = &'a String>,
+    resolver: &str,
+) -> Vec<String> {
+    let mut scopes: Vec<String> = hosts
+        .into_iter()
+        .map(|h| format!("{CAP_ADDRESS}{h}"))
+        .collect();
+    if !scopes.is_empty() {
+        scopes.push(format!("{CAP_ADDRESS}{resolver}"));
+    }
+    scopes
+}

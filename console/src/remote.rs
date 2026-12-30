@@ -32,7 +32,7 @@ use ikigai_core::{Capability, Kernel};
 use ikigai_quic::{Identity, Minter, PeerIdentity, Session, TrustList};
 use serde::Deserialize;
 
-use crate::data::{CAP_ADDRESS, CAP_READ, CAP_WRITE};
+use crate::data::{address_grants, CAP_READ, CAP_WRITE};
 
 /// Who the history says made a change through this door, before the client's name.
 pub const PRINCIPAL: &str = "urn:name:console:client:";
@@ -127,12 +127,13 @@ pub fn read_clients(file: &Path) -> Result<Vec<(Client, String)>, String> {
     Ok(out)
 }
 
-/// What `client` may do: read and change its own domains, one by one, and ask DNS where a domain
-/// points. Never add a domain, never say that the resolver serves one, and never any domain at
-/// once.
-pub fn grants(client: &Client) -> Capability {
-    let mut scopes = vec![CAP_ADDRESS.to_string()];
-    for host in client.read.union(&client.write) {
+/// What `client` may do: read and change its own domains, one by one, and ask DNS where those
+/// domains and the resolver's host `resolver` point. Never add a domain, never say that the
+/// resolver serves one, never any domain at once, and never ask DNS about another host.
+pub fn grants(client: &Client, resolver: &str) -> Capability {
+    let readable: BTreeSet<String> = client.read.union(&client.write).cloned().collect();
+    let mut scopes = address_grants(&readable, resolver);
+    for host in &readable {
         scopes.push(format!("{CAP_READ}{host}"));
     }
     for host in &client.write {
@@ -142,7 +143,7 @@ pub fn grants(client: &Client) -> Capability {
 }
 
 /// The session of the listed caller whose certificate this is, or `None` to refuse it.
-fn minter(file: PathBuf) -> Minter {
+fn minter(file: PathBuf, resolver: String) -> Minter {
     Arc::new(move |peer: &PeerIdentity| {
         let listed = match read_clients(&file) {
             Ok(listed) => listed,
@@ -156,7 +157,7 @@ fn minter(file: PathBuf) -> Minter {
         });
         match found {
             Some((client, _)) => Some(Session {
-                capability: grants(&client),
+                capability: grants(&client, &resolver),
                 file_segment: String::new(),
                 principal: Some(format!("{PRINCIPAL}{}", client.name)),
             }),
@@ -223,18 +224,20 @@ pub fn bind(at: SocketAddr) -> Result<std::net::UdpSocket, String> {
 }
 
 /// Serve `kernel` on `socket` to the callers `clients` lists, until the endpoint fails. Blocks.
+/// `resolver` is the resolver's host, as in [`grants`].
 pub fn serve(
     kernel: Arc<Kernel>,
     socket: std::net::UdpSocket,
     identity: &Identity,
     clients: PathBuf,
+    resolver: String,
 ) -> Result<(), String> {
     ikigai_quic::serve_trusting_on(
         kernel,
         socket,
         identity,
         trust(clients.clone()),
-        minter(clients),
+        minter(clients, resolver),
         ikigai_quic::DEFAULT_IDLE_TIMEOUT,
         Some(MAX_AGE),
     )
@@ -357,7 +360,7 @@ mod tests {
             read: ["a.example.org".to_string()].into(),
             write: ["b.example.org".to_string()].into(),
         };
-        let cap = grants(&client);
+        let cap = grants(&client, "resolver.example");
         assert!(cap.satisfies(&format!("{CAP_READ}a.example.org")));
         assert!(!cap.satisfies(&format!("{CAP_WRITE}a.example.org")));
         assert!(cap.satisfies(&format!("{CAP_READ}b.example.org")));
@@ -365,5 +368,23 @@ mod tests {
         assert!(!cap.satisfies(&format!("{CAP_READ}c.example.org")));
         assert!(!cap.satisfies(crate::data::CAP_ADD));
         assert!(!cap.satisfies(crate::data::CAP_OPERATE));
+        let address = |host: &str| format!("{}{host}", crate::data::CAP_ADDRESS);
+        for mine in ["a.example.org", "b.example.org", "resolver.example"] {
+            assert!(cap.satisfies(&address(mine)), "{mine}");
+        }
+        assert!(!cap.satisfies(&address("c.example.org")));
+        assert!(!cap.satisfies(&address("169.254.169.254")));
+    }
+
+    #[test]
+    fn a_client_with_no_domains_asks_dns_about_nothing() {
+        let client = Client {
+            name: "idle".into(),
+            certificate: "idle.pem".into(),
+            read: BTreeSet::new(),
+            write: BTreeSet::new(),
+        };
+        let cap = grants(&client, "resolver.example");
+        assert_eq!(cap.scopes().map(|s| s.len()), Some(0), "{:?}", cap.scopes());
     }
 }

@@ -81,7 +81,8 @@ fn owner(host: &str) -> Capability {
     Capability::scoped([
         format!("{}{host}", data::CAP_READ),
         format!("{}{host}", data::CAP_WRITE),
-        data::CAP_ADDRESS.to_string(),
+        format!("{}{host}", data::CAP_ADDRESS),
+        format!("{}resolver.example", data::CAP_ADDRESS),
         "urn:cap:kernel:listen".to_string(),
     ])
 }
@@ -777,6 +778,24 @@ async fn a_write_is_heard_by_everything_that_shows_it() {
 }
 
 #[tokio::test]
+async fn a_caller_asks_dns_about_its_own_domains_and_the_resolver_only() {
+    let dir = dir();
+    let (_, kernel) = over(&dir);
+    let address = |host: &str| format!("{}{host}", data::ADDRESS);
+    for mine in [HOST, "resolver.example"] {
+        let found = ask(&kernel, &owner(HOST), Verb::Source, &address(mine), &[]).await;
+        assert!(found.is_ok(), "{mine}: {found:?}");
+    }
+    for other in [OTHER, "metadata.internal.example"] {
+        let refused = ask(&kernel, &owner(HOST), Verb::Source, &address(other), &[]).await;
+        assert!(
+            matches!(refused, Err(Error::Denied(_))),
+            "{other}: {refused:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn setup_says_what_is_missing() {
     let dir = dir();
     let (store, kernel) = over(&dir);
@@ -832,7 +851,7 @@ async fn serve(dir: &Dir) -> std::net::SocketAddr {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let at = listener.local_addr().unwrap();
     let config = door::config(at, "names", "ann").unwrap();
-    let cap = door::operator(store, "ann");
+    let cap = door::operator(store, "ann", "resolver.example");
     tokio::spawn(
         async move { ikigai_web::serve_with_listener(kernel, cap, listener, config).await },
     );
@@ -2749,12 +2768,15 @@ async fn every_route_in_the_code_keeps_one_domains_caller_out_of_another() {
     let at = listener.local_addr().unwrap();
     let config = door::config(at, "names", "ann").unwrap();
     // The grants a caller over QUIC holds for HOST, at the HTTP door.
-    let mine = ikigai_name_console::remote::grants(&ikigai_name_console::remote::Client {
-        name: "ann".into(),
-        certificate: "ann.pem".into(),
-        read: Default::default(),
-        write: [HOST.to_string()].into(),
-    });
+    let mine = ikigai_name_console::remote::grants(
+        &ikigai_name_console::remote::Client {
+            name: "ann".into(),
+            certificate: "ann.pem".into(),
+            read: Default::default(),
+            write: [HOST.to_string()].into(),
+        },
+        "resolver.example",
+    );
     let mut scopes: Vec<String> = mine.scopes().unwrap().iter().cloned().collect();
     scopes.push("urn:cap:kernel:listen".into());
     let cap: ikigai_web::CapFn = Arc::new(move |_| Capability::scoped(scopes.clone()));

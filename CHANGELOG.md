@@ -11,6 +11,9 @@
   404, as one nobody added; it never adds a domain or makes one live. The history names it
   `urn:name:console:client:{name}`, at the console's own time. The clients file is read at every
   connection, and a connection lives five minutes at most.
+  A clients file that lists a name or a certificate twice, or a client named `operator`, is
+  refused and names it. Asking the console's DNS where a host points is granted host by host
+  (`urn:cap:name:console:address:{host}`): a caller's own domains and the resolver's host.
 - The resolver and the console as two system users: unit files in `console/deploy/`, a README
   table of what each may write, and a threat model.
 - A test takes the console's routes from the code (and its screens from `screen::SCREENS`) and
