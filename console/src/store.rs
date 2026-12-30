@@ -123,7 +123,9 @@ pub struct Change {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub also: Vec<String>,
     /// The names of the same request that were not saved, because a rename failed part way or
-    /// their file was edited by hand before the request finished. This change was saved.
+    /// their file was edited by hand before the request finished. This change was saved. The
+    /// history keeps it once, on the request's last change; a change read one at a time or in a
+    /// list has it filled in.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unsaved: Vec<String>,
 }
@@ -613,6 +615,18 @@ impl Past {
 
     fn last_id(&self) -> u64 {
         self.changes.last().map_or(0, |c| c.id)
+    }
+
+    /// A change as it is read: with the names of its request that were not saved, which the
+    /// history keeps once, on the request's last change.
+    fn read_out(&self, change: &Change) -> Change {
+        let mut change = change.clone();
+        if let Some(last) = change.through.filter(|t| *t != change.id) {
+            if let Ok(n) = self.changes.binary_search_by_key(&last, |c| c.id) {
+                change.unsaved.clone_from(&self.changes[n].unsaved);
+            }
+        }
+        change
     }
 }
 
@@ -1721,7 +1735,12 @@ impl Store {
             .map(|(n, c)| Change {
                 id: first + n as u64,
                 through: several.then_some(last),
-                unsaved: unsaved.clone(),
+                // Kept once, on the request's last change; reading a change fills it in.
+                unsaved: if first + n as u64 == last {
+                    unsaved.clone()
+                } else {
+                    Vec::new()
+                },
                 ..c.clone()
             })
             .collect();
@@ -1775,7 +1794,11 @@ impl Store {
     /// One change.
     pub fn change(&self, host: &str, id: u64) -> Result<Option<Change>, Error> {
         let past = self.past(host)?;
-        Ok(past.changes.iter().find(|c| c.id == id).cloned())
+        Ok(past
+            .changes
+            .binary_search_by_key(&id, |c| c.id)
+            .ok()
+            .map(|n| past.read_out(&past.changes[n])))
     }
 
     /// The `limit` newest changes before number `before`, newest first, of `name` when one is
@@ -1793,7 +1816,11 @@ impl Store {
             .iter()
             .rev()
             .filter(|c| before.is_none_or(|b| c.id < b) && name.is_none_or(|n| c.name == n));
-        let list = found.by_ref().take(limit).cloned().collect();
+        let list = found
+            .by_ref()
+            .take(limit)
+            .map(|c| past.read_out(c))
+            .collect();
         Ok((list, found.next().is_some()))
     }
 

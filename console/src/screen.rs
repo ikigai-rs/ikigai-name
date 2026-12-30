@@ -213,6 +213,29 @@ fn manner(v: &Value) -> String {
     }
 }
 
+/// The names of a change's request that were not saved, in words, or nothing.
+fn unsaved(c: &Value) -> Option<String> {
+    let names: Vec<&str> = c["unsaved"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    match names.len() {
+        0 => None,
+        1 => Some(format!("{} was not changed", names[0])),
+        _ => Some(format!("{} were not changed", names.join(", "))),
+    }
+}
+
+/// What a change did, and what of its request was not saved, in words.
+fn did_all(c: &Value) -> String {
+    match unsaved(c) {
+        Some(lost) => format!("{}. Part of the same request was not saved: {lost}", did(c)),
+        None => did(c),
+    }
+}
+
 /// What a change did, in words.
 fn did(c: &Value) -> String {
     if let Some(undone) = c["undoes"].as_u64() {
@@ -833,7 +856,7 @@ fn change_row(c: &Value) -> Node {
         "row",
         vec![
             link(&when(s(c, "at")), s(c, "href")),
-            text(&did(c)),
+            text(&did_all(c)),
             text(&answer(&c["after"])),
             text(who(s(c, "by"))),
         ],
@@ -860,7 +883,7 @@ async fn changes(inv: &Invocation<'_>, host: &str, arg: &str) -> Result<Node, Er
                 vec![
                     link(&when(s(c, "at")), s(c, "href")),
                     text(s(c, "name")),
-                    text(&did(c)),
+                    text(&did_all(c)),
                     text(who(s(c, "by"))),
                 ],
             )
@@ -903,6 +926,15 @@ async fn change(inv: &Invocation<'_>, host: &str, id: &str) -> Result<Node, Erro
         row("row", vec![text("When"), text(&when(s(&c, "at")))]),
         row("row", vec![text("By"), text(who(s(&c, "by")))]),
     ];
+    if let Some(lost) = unsaved(&c) {
+        facts.push(row(
+            "row",
+            vec![
+                text("Not saved"),
+                text(&format!("Part of the same request: {lost}")),
+            ],
+        ));
+    }
     if let Some(undone) = c["undoes"].as_u64() {
         facts.push(row(
             "row",

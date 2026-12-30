@@ -1869,7 +1869,10 @@ fn a_hand_edit_made_while_a_save_renames_its_files_is_never_overwritten() {
     let changes = store.changes(HOST).unwrap();
     let names: Vec<&str> = changes.iter().map(|c| c.name.as_str()).collect();
     assert_eq!(names, ["id/ann", "two/x"], "{changes:?}");
-    assert_eq!(changes[0].unsaved, ["doc/a"]);
+    // Kept once, on the request's last change, and filled in when a change is read.
+    assert!(changes[0].unsaved.is_empty(), "{changes:?}");
+    assert_eq!(changes[1].unsaved, ["doc/a"]);
+    assert_eq!(store.change(HOST, 1).unwrap().unwrap().unsaved, ["doc/a"]);
     assert!(left_behind(&dir).is_empty(), "{:?}", left_behind(&dir));
 }
 
@@ -2545,7 +2548,8 @@ fn recovery_a_table_folder_that_cannot_be_read() {
     let changes = store.changes(HOST).unwrap();
     let names: Vec<&str> = changes.iter().map(|c| c.name.as_str()).collect();
     assert_eq!(names, ["id/ann", "doc/a"], "{changes:?}");
-    assert_eq!(changes[0].unsaved, ["two/x"]);
+    assert_eq!(store.change(HOST, 1).unwrap().unwrap().unsaved, ["two/x"]);
+    assert_eq!(changes[1].unsaved, ["two/x"]);
     assert_eq!(
         store.row(HOST, "doc/a").unwrap().answer,
         Answer::Live {
@@ -2590,4 +2594,42 @@ fn recovery_a_rename_that_fails_is_settled_and_the_record_says_so() {
     assert_eq!(names, ["doc/a"], "{changes:?}");
     assert_eq!(changes[0].unsaved, ["id/ann"]);
     assert!(left_behind(&dir).is_empty(), "{:?}", left_behind(&dir));
+}
+
+#[tokio::test]
+async fn what_was_not_saved_is_kept_once_and_said_on_the_history_and_change_pages() {
+    let dir = dir();
+    {
+        let (store, _, _) = tabled(&dir);
+        // Three changes, and the registry's rename fails after the table's.
+        ikigai_name_console::store::fail_rename_at(Some(1));
+        let all = [
+            point("id/ann", "https://example.org/new"),
+            point("id/bea", "https://example.org/bea"),
+            point("doc/a", "https://example.org/b"),
+        ];
+        store.commit(HOST, &all, AT, "t").unwrap_err();
+    }
+    // One copy of the list in the history, on the request's last change.
+    let log = dir.0.join("console").join(HOST).join("change.jsonl");
+    let text = std::fs::read_to_string(&log).unwrap();
+    assert_eq!(text.matches("unsaved").count(), 1, "{text}");
+    let at = serve(&dir).await;
+    let (code, page) = send(at, &format!("GET /domain/name/{HOST}/change"), &[PAGE], "").await;
+    assert_eq!(code, 200, "{page}");
+    assert_eq!(page.matches("doc/a was not changed").count(), 2, "{page}");
+    let (code, page) = send(
+        at,
+        &format!("GET /domain/name/{HOST}/change/id/1"),
+        &[PAGE],
+        "",
+    )
+    .await;
+    assert_eq!(code, 200, "{page}");
+    assert!(page.contains("Not saved"), "{page}");
+    assert!(page.contains("doc/a was not changed"), "{page}");
+    // And the API gives every change of the request its list.
+    let (code, answer) = send(at, &format!("GET /domain/name/{HOST}/change/id/1"), &[], "").await;
+    assert_eq!(code, 200, "{answer}");
+    assert!(answer.contains("\"unsaved\""), "{answer}");
 }
