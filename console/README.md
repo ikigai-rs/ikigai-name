@@ -109,6 +109,11 @@ rename that fails part way while the console runs is settled the same way, and t
 answered with an error that names what did not change. An edit of a table by hand gets the row a
 new version, as an edit of the registry does.
 
+Each file is compared again just before its own rename, so an edit by hand made while a save is
+renaming its other files stands, and is settled as a rename that failed. A window of microseconds
+stays, between that last read and the rename: an edit made inside it is overwritten. Only a lock
+that every editor takes would close it, and an editor by hand takes none.
+
 The console follows no link, as the resolver does not: a table that is a link, or that is reached
 through a linked folder, is left alone and shown so. A table is found, prepared and recovered
 beside the registry's own name, `DIR/domain/{host}/registry.json`, even when that is a link.

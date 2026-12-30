@@ -1826,6 +1826,54 @@ fn a_rename_that_fails_part_way_keeps_the_record_of_what_changed() {
 }
 
 #[test]
+fn a_hand_edit_made_while_a_save_renames_its_files_is_never_overwritten() {
+    let dir = dir();
+    let (store, _, table) = tabled(&dir);
+    let folder = table.parent().unwrap().to_path_buf();
+    let registry = folder.join("registry.json");
+    // A second table, so the request renames two tables and then the registry.
+    let mut value: Value = serde_json::from_slice(&std::fs::read(&registry).unwrap()).unwrap();
+    value["namespaces"].as_array_mut().unwrap().push(json!({
+        "prefix": "two", "owner": "urn:cap:name:admin:two", "strategy": "redirect",
+        "names": "exact", "table": "urn:file:two.names.json"}));
+    std::fs::write(&registry, value.to_string()).unwrap();
+    let second = folder.join("two.names.json");
+    std::fs::write(
+        &second,
+        json!({"rows": [{"name": "x", "target": "https://example.org/x"}]}).to_string(),
+    )
+    .unwrap();
+    let (store, _) = {
+        drop(store);
+        over(&dir)
+    };
+    // As soon as the first table is renamed, the registry is edited by hand.
+    let hand = std::fs::read_to_string(&registry)
+        .unwrap()
+        .replace("https://example.org/a", "https://example.org/by-hand");
+    let (path, edit) = (registry.clone(), hand.clone());
+    ikigai_name_console::store::before_rename(2, move || std::fs::write(path, edit).unwrap());
+    let all = [
+        point("id/ann", "https://example.org/new"),
+        point("two/x", "https://example.org/y"),
+        point("doc/a", "https://example.org/b"),
+    ];
+    let err = store.commit(HOST, &all, AT, "t").unwrap_err().to_string();
+    assert!(err.contains("only part of this request was saved"), "{err}");
+    assert!(err.contains("edited"), "{err}");
+    assert!(!err.contains(&*folder.to_string_lossy()), "{err}");
+    // The edit stands, and the two tables that were renamed keep their record.
+    assert_eq!(std::fs::read_to_string(&registry).unwrap(), hand);
+    assert_eq!(table_rows(&table)[0]["target"], "https://example.org/new");
+    assert_eq!(table_rows(&second)[0]["target"], "https://example.org/y");
+    let changes = store.changes(HOST).unwrap();
+    let names: Vec<&str> = changes.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["id/ann", "two/x"], "{changes:?}");
+    assert_eq!(changes[0].unsaved, ["doc/a"]);
+    assert!(left_behind(&dir).is_empty(), "{:?}", left_behind(&dir));
+}
+
+#[test]
 fn a_crash_after_the_first_rename_and_a_hand_edit_keep_the_record_of_what_changed() {
     let dir = dir();
     let (store, _, table) = tabled(&dir);

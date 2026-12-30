@@ -138,10 +138,37 @@ struct Saving {
     files: Vec<(PathBuf, Vec<String>)>,
 }
 
+type Hook = Box<dyn FnOnce()>;
+
 thread_local! {
     static FAIL_RENAME: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     static BEFORE_COMPARE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
+    static BEFORE_RENAME: std::cell::RefCell<Option<(usize, Hook)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// For tests: `then` runs once in the next save on this thread, just before the `n`th file is
+/// compared again and renamed, as an edit by hand made while the save renames its files.
+#[doc(hidden)]
+pub fn before_rename(n: usize, then: impl FnOnce() + 'static) {
+    BEFORE_RENAME.with(|b| *b.borrow_mut() = Some((n, Box::new(then))));
+}
+
+fn run_before_rename(n: usize) {
+    let then = BEFORE_RENAME.with(|b| {
+        let mut b = b.borrow_mut();
+        match b.take() {
+            Some((at, then)) if at == n => Some(then),
+            other => {
+                *b = other;
+                None
+            }
+        }
+    });
+    if let Some(then) = then {
+        then();
+    }
 }
 
 /// For tests: `then` runs once in the next save on this thread, after the request is recorded
@@ -2148,10 +2175,25 @@ impl Store {
             }
         }
         let mut done: Vec<PathBuf> = Vec::new();
-        for (n, (_, path, next, ..)) in files.iter().enumerate() {
-            if let Err(e) = rename_file(next, path, n) {
+        for (n, (_, path, next, read, what)) in files.iter().enumerate() {
+            run_before_rename(n);
+            // Compared again just before its own rename: an edit by hand made while the save
+            // renames its other files is a rename that failed, and is never overwritten. A
+            // window of microseconds, between this read and the rename, stays.
+            let failed = match fs::read(path) {
+                Ok(now) if now == *read => rename_file(next, path, n).err().map(|e| {
+                    let shown = format!("{what} could not be replaced ({e})");
+                    (io(path, e), shown)
+                }),
+                Ok(_) => Some((edited(what), format!("{what} was edited meanwhile"))),
+                Err(e) => {
+                    let shown = format!("{what} could not be read ({e})");
+                    Some((io(path, e), shown))
+                }
+            };
+            if let Some((e, shown)) = failed {
                 if done.is_empty() {
-                    return Err((io(path, e), false));
+                    return Err((e, false));
                 }
                 // Part way: what was renamed has happened and keeps its record, and the rest
                 // did not, which the record says.
@@ -2169,9 +2211,8 @@ impl Store {
                 settled.map_err(|e| (e, true))?;
                 return Err((
                     Error::Endpoint(format!(
-                        "only part of this request was saved: {} could not be replaced ({e}), so \
-                         {} did not change. The history says which did",
-                        path.display(),
+                        "only part of this request was saved: {shown}, so {} did not change. The \
+                         history says which did",
                         lost.join(", ")
                     )),
                     true,
