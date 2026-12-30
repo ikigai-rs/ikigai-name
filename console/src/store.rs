@@ -134,8 +134,14 @@ pub struct Change {
 struct Saving {
     /// The last change of the request.
     id: u64,
-    /// Each file it writes, and the names whose change is in it.
+    /// Each file it writes, relative to the domain's folder (`registry.json` for the registry,
+    /// wherever it leads), and the names whose change is in it. An older console wrote full
+    /// paths, which are read as they are.
     files: Vec<(PathBuf, Vec<String>)>,
+    /// For each file, the digest of what it held before the request and of what it holds after:
+    /// recovery decides from these alone. Empty in the older form.
+    #[serde(default)]
+    digests: Vec<(String, String)>,
 }
 
 type Hook = Box<dyn FnOnce()>;
@@ -1289,6 +1295,7 @@ type Table = (Arc<Vec<u8>>, Arc<Vec<u8>>, Result<Arc<Value>, String>);
 const PENDING: &str = "registry.next.";
 const TABLE_PENDING: &str = ".next.";
 const SAVING: &str = "saving.json";
+const REGISTRY: &str = "registry.json";
 
 impl Store {
     /// Open `root`, creating it when it is not there, and finish a write a crash interrupted.
@@ -1350,6 +1357,18 @@ impl Store {
     }
 
     /// The registry file itself, wherever a link leads.
+    /// Where a file `saving.json` lists is: the registry wherever its name leads, a table in the
+    /// domain's folder, and a full path, as an older console wrote it, as it is.
+    fn located(&self, host: &str, rel: &Path) -> PathBuf {
+        if rel == Path::new(REGISTRY) {
+            return self
+                .registry_file(host)
+                .unwrap_or_else(|_| self.registry_path(host));
+        }
+        let folder = self.registry_path(host);
+        folder.parent().unwrap_or(Path::new(".")).join(rel)
+    }
+
     fn registry_file(&self, host: &str) -> Result<PathBuf, Error> {
         let path = self.registry_path(host);
         fs::canonicalize(&path).map_err(|e| io(&path, e))
@@ -1389,7 +1408,11 @@ impl Store {
             let listed = match fs::read_dir(dir) {
                 Ok(listed) => listed,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-                Err(e) => return Err(io(dir, e)),
+                // One folder that cannot be read is skipped, and said so; the rest recovered.
+                Err(e) => {
+                    eprintln!("ikigai-name-console: {host}: a folder of tables cannot be read ({}), so it is not recovered", e.kind());
+                    return Ok(());
+                }
             };
             for entry in listed {
                 let entry = entry.map_err(|e| io(dir, e))?;
@@ -1414,6 +1437,10 @@ impl Store {
             let Some(file) = entry["table"].as_str().and_then(table_file) else {
                 continue;
             };
+            // As reading does, recovery follows no link to a table.
+            if linked(&dir, &file).is_some() {
+                continue;
+            }
             let path = dir.join(file);
             let name = path.file_name().map(|f| f.to_string_lossy().into_owned());
             if let (Some(name), Some(parent)) = (name, path.parent()) {
@@ -1430,6 +1457,50 @@ impl Store {
             .and_then(|b| serde_json::from_slice::<Saving>(&b).ok())
             .filter(|s| last > 0 && s.id == last);
         let now = |path: &Path| fs::read(path).map(|b| digest_of(&b)).unwrap_or_default();
+        let request = || -> Vec<Change> {
+            past.changes
+                .iter()
+                .filter(|c| c.through.unwrap_or(c.id) == last)
+                .cloned()
+                .collect()
+        };
+        // Written with each file's digests: each listed file is decided from them alone, never
+        // from what the registry names today, and the history is corrected before any prepared
+        // file is deleted.
+        if let Some(saving) = saving.as_ref().filter(|s| s.digests.len() == s.files.len()) {
+            let mut done: Vec<PathBuf> = Vec::new();
+            for ((rel, _), (before, after)) in saving.files.iter().zip(&saving.digests) {
+                let into = self.located(host, rel);
+                if rel != Path::new(REGISTRY) && linked(&dir, rel).is_some() {
+                    continue;
+                }
+                let held = now(&into);
+                if held == *after {
+                    done.push(into);
+                } else if held == *before {
+                    let next = if rel == Path::new(REGISTRY) {
+                        into.with_file_name(format!("{PENDING}{last}.{before}"))
+                    } else {
+                        pending_of(&into, last, before)
+                    };
+                    // Renamed only when this request prepared it; a failed rename is settled.
+                    if next.exists() && rename_file(&next, &into, usize::MAX).is_ok() {
+                        let _ = sync_dir(into.parent().unwrap_or(Path::new(".")));
+                        done.push(into);
+                    }
+                }
+            }
+            if done.len() < saving.files.len() {
+                self.settle(host, past.before, &request(), saving, &done)?;
+            }
+            for (next, ..) in ours.iter().chain(&stale) {
+                let _ = fs::remove_file(next);
+            }
+            return match fs::remove_file(&manifest) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(io(&manifest, e)),
+                _ => Ok(()),
+            };
+        }
         // Tables first, then the registry, as the write does.
         let mut ours = ours;
         ours.sort_by_key(|(_, into, _, _)| *into == registry);
@@ -1499,7 +1570,7 @@ impl Store {
         let saved: Vec<&String> = saving
             .files
             .iter()
-            .filter(|(p, _)| done.contains(p))
+            .filter(|(p, _)| done.contains(&self.located(host, p)))
             .flat_map(|(_, names)| names)
             .collect();
         let (kept, lost): (Vec<&Change>, Vec<&Change>) =
@@ -2078,15 +2149,31 @@ impl Store {
         let mut saving = Saving {
             id: last,
             files: Vec::new(),
+            digests: Vec::new(),
         };
+        let folder = self.registry_path(host);
+        let folder = folder.parent().unwrap_or(Path::new("."));
         for change in &made {
-            let file = match book.sheet_of(&change.name) {
-                Some((n, _)) => book.leaves[book.sheets[n].leaf].path.clone(),
-                None => path.clone(),
+            let (file, digests) = match book.sheet_of(&change.name) {
+                Some((n, _)) => {
+                    let leaf = &book.leaves[book.sheets[n].leaf];
+                    let table = tables.iter().find(|(l, ..)| l.path == leaf.path);
+                    let after =
+                        table.map_or_else(|| digest_of(&leaf.read), |(_, b, _)| digest_of(b));
+                    let rel = leaf.path.strip_prefix(folder).unwrap_or(&leaf.path);
+                    (rel.to_path_buf(), (digest_of(&leaf.read), after))
+                }
+                None => (
+                    PathBuf::from(REGISTRY),
+                    (digest_of(&book.read.bytes), digest_of(&bytes)),
+                ),
             };
             match saving.files.iter_mut().find(|(p, _)| *p == file) {
                 Some((_, names)) => names.push(change.name.clone()),
-                None => saving.files.push((file, vec![change.name.clone()])),
+                None => {
+                    saving.files.push((file, vec![change.name.clone()]));
+                    saving.digests.push(digests);
+                }
             }
         }
         let saved = self.save(
@@ -2215,7 +2302,7 @@ impl Store {
                 let lost: Vec<&str> = saving
                     .files
                     .iter()
-                    .filter(|(p, _)| !done.contains(p))
+                    .filter(|(p, _)| !done.contains(&self.located(host, p)))
                     .flat_map(|(_, names)| names.iter().map(String::as_str))
                     .collect();
                 settled.map_err(|e| (e, true))?;

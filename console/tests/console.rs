@@ -1899,6 +1899,47 @@ fn a_history_rewritten_and_killed_half_way_keeps_every_line() {
 }
 
 #[test]
+fn a_crash_before_any_rename_and_an_entry_removed_by_hand_records_only_what_changed() {
+    let dir = dir();
+    let (store, _, table) = tabled(&dir);
+    let registry = dir.0.join("domain").join(HOST).join("registry.json");
+    let manifest = dir.0.join("console").join(HOST).join("saving.json");
+    let old_table = std::fs::read(&table).unwrap();
+    // The console is killed just before its first rename: the request is recorded, its files
+    // prepared, and `saving.json` written by the save itself.
+    ikigai_name_console::store::before_rename(0, || panic!("killed"));
+    let both = [
+        point("id/ann", "https://example.org/new"),
+        point("doc/a", "https://example.org/b"),
+    ];
+    let killed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        store.commit(HOST, &both, AT, "t")
+    }));
+    assert!(killed.is_err());
+    drop(store);
+    let saving: Value = serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+    assert_eq!(saving["files"][0][0], "id.names.json", "{saving}");
+    assert_eq!(saving["files"][1][0], "registry.json", "{saving}");
+    assert_eq!(saving["digests"].as_array().unwrap().len(), 2, "{saving}");
+    // By hand, the entry naming the table is removed: the registry no longer names it.
+    let mut value: Value = serde_json::from_slice(&std::fs::read(&registry).unwrap()).unwrap();
+    value["namespaces"].as_array_mut().unwrap().remove(0);
+    let hand = value.to_string();
+    std::fs::write(&registry, &hand).unwrap();
+    let (store, _) = over(&dir);
+    // The table still held what the request read, so its change is finished and recorded; the
+    // registry's edit stands, and the record says doc/a was not saved.
+    assert_eq!(std::fs::read_to_string(&registry).unwrap(), hand);
+    assert_ne!(std::fs::read(&table).unwrap(), old_table);
+    assert_eq!(table_rows(&table)[0]["target"], "https://example.org/new");
+    let changes = store.changes(HOST).unwrap();
+    let names: Vec<&str> = changes.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["id/ann"], "{changes:?}");
+    assert_eq!(changes[0].unsaved, ["doc/a"]);
+    assert!(left_behind(&dir).is_empty(), "{:?}", left_behind(&dir));
+}
+
+#[test]
 fn a_crash_after_the_first_rename_and_a_hand_edit_keep_the_record_of_what_changed() {
     let dir = dir();
     let (store, _, table) = tabled(&dir);
