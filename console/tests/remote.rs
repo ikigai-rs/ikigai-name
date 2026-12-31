@@ -16,7 +16,6 @@ struct Running {
     child: Child,
     dir: PathBuf,
     quic: std::net::SocketAddr,
-    #[cfg_attr(not(feature = "resolver"), allow(dead_code))]
     http: std::net::SocketAddr,
 }
 impl Drop for Running {
@@ -61,6 +60,9 @@ fn start(tag: &str) -> (Running, ikigai_quic::Identity, ikigai_quic::Identity) {
         .args([
             "--listen",
             "127.0.0.1:0",
+            // No test asks the real DNS: a port nothing answers on refuses at once.
+            "--dns",
+            "127.0.0.1:9",
             "--quic",
             "127.0.0.1:0",
             "--clients",
@@ -340,4 +342,37 @@ fn the_resolver_answers_a_change_made_through_the_console() {
     assert!(answer.starts_with("HTTP/1.1 410"), "{answer}");
     let _ = child.kill();
     let _ = child.wait();
+}
+
+#[test]
+fn a_caller_over_quic_is_given_a_proof_of_its_own() {
+    use std::io::{Read, Write};
+    let (running, ann, bob) = start("proof");
+    let as_ann = connect(&running, &ann);
+    let set = ask(&as_ann, Verb::Source, &domain(HOST, ":setup"), &[]).unwrap();
+    let anns = set["proof"]["record"]["value"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        set["proof"]["record"]["name"],
+        format!("_ikigai-name.{HOST}.")
+    );
+    // The operator at this machine is another person, with another value.
+    let mut stream = std::net::TcpStream::connect(running.http).unwrap();
+    write!(
+        stream,
+        "GET /domain/name/{HOST}/setup HTTP/1.1\r\nHost: {}\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
+        running.http
+    )
+    .unwrap();
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).unwrap();
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    assert!(answer.contains("ikigai-name-proof="), "{answer}");
+    assert!(!answer.contains(&anns), "the operator's proof is not ann's");
+    // Bob may not read the domain: not found, and no proof made for him.
+    let as_bob = connect(&running, &bob);
+    let refused = ask(&as_bob, Verb::Source, &domain(HOST, ":setup"), &[]);
+    assert!(matches!(refused, Err(Error::NotFound(_))), "{refused:?}");
 }

@@ -998,79 +998,229 @@ async fn change(inv: &Invocation<'_>, host: &str, id: &str) -> Result<Node, Erro
     Ok(page(&format!("Change {id}"), said))
 }
 
+/// What to type where a DNS service adds the domain it manages to each name by itself. That is
+/// the zone, which for `id.example.org` is most often `example.org` and not the host.
+fn short_names(host: &str, top: bool) -> String {
+    let label = crate::dns::PROOF_LABEL;
+    match host.split_once('.') {
+        Some((first, parent)) if !top && parent.contains('.') => format!(
+            "Many DNS services add the domain they manage to each name by themselves. Leave that \
+             part out there: if yours manages {parent}, type {label}.{first} for the TXT record \
+             and {first} for the other."
+        ),
+        _ => format!(
+            "Many DNS services add {host} to each name by themselves. Leave that part out there: \
+             type {label} for the TXT record, and @ or nothing for the others."
+        ),
+    }
+}
+
 async fn setup(inv: &Invocation<'_>, host: &str) -> Result<Node, Error> {
     let set = get(inv, &of(host, ":setup"), &[]).await?;
-    let addresses = |key: &str| {
-        let all: Vec<&str> = list(&set["address"], key)
-            .iter()
-            .filter_map(Value::as_str)
-            .collect();
-        match all.is_empty() {
-            true => "no address".to_string(),
-            false => all.join(", "),
+    // Each value DNS gave is shown in quotation marks, so where it begins and ends is plain.
+    let quoted = |v: &Value, more: &Value, empty: &str| {
+        let all: Vec<String> = v
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| match x {
+                        Value::String(t) => Some(format!("\u{201C}{t}\u{201D}")),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let more = more.as_u64().unwrap_or(0);
+        match (all.is_empty(), more) {
+            (true, _) => empty.to_string(),
+            (false, 0) => all.join(", "),
+            (false, n) => format!("{} and {n} more not shown", all.join(", ")),
         }
     };
-    let points = set["address"]["ok"] == true;
-    let live = s(&set, "state") == "live";
-    let dns = if points {
-        "Done".to_string()
-    } else {
-        format!(
-            "Not yet. {host} answers {}, and should answer {}.",
-            addresses("found"),
-            addresses("wanted")
-        )
+    let plain = |v: &Value| -> String {
+        v.as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default()
     };
+    let asked = set["asked"] != false;
+    let again = set["retry_after"].as_u64().unwrap_or(60);
+    let not_asked =
+        format!("Not checked: DNS was asked too often. Check again in {again} seconds.");
+    // No name server to ask is the operator's to mend, and waiting does not help.
+    let unable = list(&set, "failed")
+        .iter()
+        .filter_map(Value::as_str)
+        .find(|f| f.starts_with(crate::dns::UNABLE));
+    let unknown = match unable {
+        Some(why) => format!(
+            "Not known. {why}. The operator can name a server with --dns, or start the console \
+             again once this machine has DNS settings."
+        ),
+        None => "Not known: DNS did not answer in time, or refused. Check again in a minute."
+            .to_string(),
+    };
+    let proof = &set["proof"];
+    let proof_name = s(&proof["record"], "name");
+    let proved = match s(proof, "says") {
+        "ok" => "Done".to_string(),
+        "too_long" => format!(
+            "Too long. {proof_name} is longer than the 253 characters DNS allows, so this \
+             domain cannot be proved; add a shorter one."
+        ),
+        _ if !asked => not_asked.clone(),
+        "unknown" => unknown.clone(),
+        "wrong" if !list(proof, "cname").is_empty() => format!(
+            "Wrong. {proof_name} is a CNAME for {}, and a TXT record reached through a CNAME is \
+             not accepted. Remove the CNAME and add the TXT record below.",
+            quoted(&proof["cname"], &Value::Null, "nothing")
+        ),
+        "wrong" => format!(
+            "Wrong. {proof_name} holds {}, and none of them is the value below. Change one of \
+             them to the value below, or add a TXT record with it; the others can stay.",
+            quoted(&proof["found"], &proof["more"], "nothing")
+        ),
+        _ => format!("Missing. {proof_name} has no TXT record yet: add the one below."),
+    };
+    let points = &set["points"];
+    let address = &set["address"];
+    let found = if address["hidden"] == true {
+        "addresses not shown, as they are another name's".to_string()
+    } else {
+        quoted(&address["found"], &address["more"], "no address")
+    };
+    let wanted = plain(&address["wanted"]);
+    let wanted = if wanted.is_empty() {
+        "the resolver's addresses".to_string()
+    } else {
+        wanted
+    };
+    let top = &points["zone_top"];
+    let pointed = match s(points, "says") {
+        "ok" => "Done".to_string(),
+        _ if !asked => not_asked.clone(),
+        "unknown" => unknown.clone(),
+        "wrong" if !list(points, "cname").is_empty() => format!(
+            "Wrong. {host} is a CNAME for {}, and should be one for {}. Change it to the record \
+             below, or remove it and add the record below.",
+            quoted(&points["cname"], &Value::Null, "nothing"),
+            s(&set, "resolver")
+        ),
+        "wrong" => format!(
+            "Wrong. {host} answers {found}, and should answer {wanted}. Change the record, or \
+             remove it and add the one below."
+        ),
+        _ if *top == true => {
+            format!("Missing. {host} has no address record, and should answer {wanted}.")
+        }
+        _ => format!("Missing. {host} has no record that points here: add the one below."),
+    };
+    let live = s(&set, "state") == "live";
     let served = match (live, s(&set, "state")) {
         (true, _) => "Done",
         (_, "suspended") => "Suspended by the operator",
         _ => "Waiting for the operator",
     };
+    let done = set["ok"] == true;
     let mut said = vec![
         nav(host),
         heading(1, "Setup"),
-        if points && live {
+        if done {
             node(
                 "status",
                 &[("content", &format!("{host} is set up."))],
                 vec![],
             )
+        } else if !asked {
+            node("status", &[("content", &not_asked)], vec![])
         } else {
-            text("Two things have to be true before names here answer.")
+            text("Three things have to be true before names here answer.")
         },
         table(
             "Where it stands",
             &["Step", "State"],
             vec![
-                row("row", vec![text("Your DNS points here"), text(&dns)]),
+                row(
+                    "row",
+                    vec![
+                        text("A TXT record shows the domain is yours"),
+                        text(&proved),
+                    ],
+                ),
+                row("row", vec![text("Your DNS points here"), text(&pointed)]),
                 row("row", vec![text("The resolver serves it"), text(served)]),
             ],
         ),
     ];
-    if !points {
-        said.push(heading(2, "Add this record"));
+    let mut records = Vec::new();
+    // Said for each record only when there is a choice: a column more is hard to read on a phone.
+    let choice = points["ok"] != true && top.is_null();
+    let mut record = |mut cells: Vec<Node>, when: String| {
+        if choice {
+            cells.push(text(&when));
+        }
+        records.push(row("row", cells));
+    };
+    if proof["ok"] != true && s(proof, "says") != "too_long" {
+        record(
+            vec![
+                text("TXT"),
+                text(proof_name),
+                text(s(&proof["record"], "value")),
+            ],
+            "Always".to_string(),
+        );
+    }
+    if points["ok"] != true {
+        for r in list(&set, "records") {
+            let when = match s(r, "when") {
+                "the top of its zone" => format!("{host} is the top of its zone"),
+                _ => format!("{host} is not the top of its zone"),
+            };
+            record(
+                vec![
+                    text(s(r, "type")),
+                    text(s(r, "name")),
+                    text(match &r["value"] {
+                        Value::String(v) => v,
+                        _ => "the resolver's address, not known yet: check again",
+                    }),
+                ],
+                when,
+            );
+        }
+    }
+    if !records.is_empty() {
+        said.push(heading(2, "Add these records"));
         said.push(text(
-            "Where you manage your domain's DNS, add one record. It can take a few minutes, \
-             sometimes longer, before everyone sees it.",
+            "Where you manage your domain's DNS, add each record below, copying its name and \
+             value as they are. It can take a few minutes, sometimes longer, before everyone \
+             sees them. Other TXT records beside this one can stay.",
         ));
-        if host.split('.').count() == 2 {
+        said.push(text(&short_names(host, top == &Value::Bool(true))));
+        if points["ok"] != true && *top == true {
             said.push(text(&format!(
-                "{host} looks like a whole domain, and most DNS services refuse this record \
-                 there. Use one they offer in its place (ALIAS, ANAME or flattening), or add a \
-                 subdomain such as id.{host} instead.",
+                "{host} is the top of its zone, where DNS allows no CNAME record. Add an address \
+                 record for each of the resolver's addresses, as below, or a record your DNS \
+                 service offers in its place (ALIAS, ANAME or flattening).",
+            )));
+        } else if points["ok"] != true && top.is_null() {
+            said.push(text(&format!(
+                "It is not known whether {host} is the top of its zone. If it is (if it is the \
+                 domain you registered, with nothing before it), DNS allows no CNAME there: add \
+                 the address records. If it is not, add the CNAME record alone."
             )));
         }
-        said.push(table(
-            "DNS record",
-            &["Type", "Name", "Value"],
-            vec![row(
-                "row",
-                vec![
-                    text(s(&set["record"], "type")),
-                    text(s(&set["record"], "name")),
-                    text(s(&set["record"], "value")),
-                ],
-            )],
+        let columns = ["Type", "Name", "Value", "Add it when"];
+        let shown = if choice { 4 } else { 3 };
+        said.push(table("DNS records", &columns[..shown], records));
+        said.push(text(
+            "The TXT value was made for you and this domain: someone else adding the same \
+             domain is given a different one.",
         ));
     }
     said.push(link("Check again", &format!("{}/setup", domain_href(host))));

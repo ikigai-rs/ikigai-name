@@ -1313,7 +1313,9 @@ task and limited to `seen/`, which no request can reach. `--git` adds another, l
 of names. It adds a name, points it somewhere else, retires it and undoes a change, shows what a
 change would do before it is made, and keeps the history. It writes the registry file this server
 reads, and either runs without the other. It has no sign-in yet, so it opens only on the machine
-it runs on.
+it runs on. A domain's setup asks for a TXT record at `_ikigai-name.{host}` that proves the person
+adding it controls it, and reads the domain's CNAME or, at a zone's top, its addresses: see
+[Proving a domain is yours](console/README.md#proving-a-domain-is-yours).
 
 ## Known limitations
 

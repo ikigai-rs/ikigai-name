@@ -1,5 +1,5 @@
 //! `ikigai-name-console DIR [--listen 127.0.0.1:1072] [--look DIR] [--resolver HOST] [--as NAME]
-//! [--quic ADDR --clients FILE [--quic-identity DIR]]`
+//! [--dns ADDR]... [--quic ADDR --clients FILE [--quic-identity DIR]]`
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -16,6 +16,8 @@ usage: ikigai-name-console DIR [options]
   --look DIR        a folder of colors, styles and pictures (a plain look)
   --resolver HOST   the host new domains point their DNS at (iriref.org)
   --as NAME         who the history says made each change (operator)
+  --dns ADDR        a name server to ask about domains, as IP or IP:PORT; repeat for more
+                    (the machine's own)
   --quic ADDR       also take callers on other machines over QUIC, at ADDR (UDP), each known
                     by its client certificate; needs --clients
   --clients FILE    the callers over QUIC, their certificates and their domains (see README)
@@ -32,6 +34,7 @@ struct Options {
     quic: Option<String>,
     clients: Option<PathBuf>,
     quic_identity: Option<PathBuf>,
+    dns: Vec<std::net::SocketAddr>,
 }
 
 fn options(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
@@ -44,6 +47,7 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
         quic: None,
         clients: None,
         quic_identity: None,
+        dns: Vec::new(),
     };
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or_else(|| format!("{arg} needs a value"));
@@ -62,6 +66,16 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
                     return Err("--as: letters, digits and - . _ only".into());
                 }
                 o.person = given;
+            }
+            "--dns" => {
+                let given = value()?;
+                let at = given
+                    .parse::<std::net::SocketAddr>()
+                    .or_else(|_| given.parse::<std::net::IpAddr>().map(|ip| (ip, 53).into()))
+                    .map_err(|_| {
+                        format!("--dns: {given} is not an address, or an address and port")
+                    })?;
+                o.dns.push(at);
             }
             "--quic" => o.quic = Some(value()?),
             "--clients" => o.clients = Some(value()?.into()),
@@ -88,6 +102,10 @@ async fn run(o: Options) -> Result<(), String> {
         None => Look::default(),
     };
     let store = Arc::new(Store::open(&o.dir).map_err(|e| e.to_string())?);
+    // The key every proof is made from is read now: a broken one stops the console here.
+    std::fs::create_dir_all(store.own_dir())
+        .map_err(|e| format!("{}: {e}", store.own_dir().display()))?;
+    ikigai_name_console::dns::Proofs::open(&store.own_dir())?;
     let listener = tokio::net::TcpListener::bind(&o.listen)
         .await
         .map_err(|e| format!("{}: {e}", o.listen))?;
@@ -98,7 +116,7 @@ async fn run(o: Options) -> Result<(), String> {
         store.clone(),
         look,
         o.resolver.clone(),
-        system_lookup(),
+        system_lookup(&o.dns)?,
     ));
     tokio::spawn(door::watch(
         kernel.clone(),

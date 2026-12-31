@@ -16,7 +16,8 @@ operator listed, and only to the domains listed beside it. See
 
 ## What it does
 
-- **Domains.** Add one, see the DNS record it needs, and see whether that record is there.
+- **Domains.** Add one, see the DNS records it needs (one that proves it is yours, one that points
+  it here), and see whether they are there and, when not, what DNS holds instead.
 - **Names.** Add a name, point it somewhere else, retire it with a reason. A retired name answers
   410 and is never given out again.
 - **A trial first.** Every change opens a page that says what happens now and what would happen
@@ -72,6 +73,7 @@ curl -X POST -H 'content-type: application/json' -d '{"undo": 1}' "$N/change"
 DIR/domain/{host}/registry.json     what the resolver serves
 DIR/console/{host}/domain.json      the domain's state
 DIR/console/{host}/change.jsonl     its history, one change a line
+DIR/console/proof-key               the key every domain's proof is made from (mode 0600)
 ```
 
 Point the resolver at a domain with `--tenant {host}=DIR/domain/{host}`. The registry is the
@@ -88,6 +90,65 @@ old registry, or the new one with its record. One console holds a folder at a ti
 **You may edit a registry by hand while the console runs.** Open pages show the edit. The name gets
 a new version, so nobody writes over it without having seen it, and the next change to that name
 keeps what you wrote as its "before". The history does not say who edited the file, or when.
+
+### Proving a domain is yours
+
+A domain's setup (`/domain/name/{host}/setup`) asks for two records, and says for each whether
+DNS holds it, and what it holds when it is missing or wrong:
+
+| record | name | value |
+|---|---|---|
+| TXT | `_ikigai-name.{host}.` | `ikigai-name-proof=` and 32 hex digits, made for this domain and you |
+| CNAME | `{host}.` | the resolver's host (`--resolver`), below the top of a zone |
+| A or AAAA | `{host}.` | at the top of a zone, one record for each of the resolver's addresses |
+
+Many DNS services add the domain they manage to each name by themselves. Leave that part out
+there: for `id.example.org` in a service that manages `example.org`, type `_ikigai-name.id` for the
+TXT record and `id` for the CNAME.
+
+The TXT value is a keyed hash (HMAC-SHA-256, cut to 128 bits) of the domain and the person the
+door names: the operator at this machine (`--as`), or a client over QUIC by its name. The key is
+32 random bytes made the first time in `DIR/console/proof-key`, so a value is the same after a
+restart, and differs for each domain and each person. Other TXT records beside it, and a value
+split into several strings, are fine. The value must be the whole record, exactly: one that only
+contains it is wrong, and a TXT record reached through a CNAME at `_ikigai-name.{host}` is not
+accepted (setup says a CNAME was found there).
+
+**Keep `proof-key`.** Every value is made from it: if it is lost or replaced, every value changes,
+and each person must add their TXT record again. It is written whole (to a new file, then
+renamed) with mode 0600, and read when the console starts: a key of the wrong length, or one
+others may read, stops the console with one sentence naming the file and what to do. A caller is
+never told the file's path.
+
+The top of a zone (a name that holds an SOA record, such as `example.org`) cannot hold a CNAME.
+There setup asks for an A or AAAA record for each of the resolver's addresses, and accepts them.
+When it is not known whether a name is a zone's top (DNS was not asked because of the limits, did
+not answer, or failed the SOA question alone), setup shows both choices and says which applies
+when. A CNAME is right when it names the resolver, and so is any chain of CNAMEs whose addresses
+are all the resolver's.
+
+When a domain is a CNAME for any name but the resolver, setup and the address resource give the
+CNAME and leave its addresses out: that name may be one inside this machine's network. A CNAME
+seen in the answer to any of the questions counts, since a domain's own name server may answer one
+question differently from another. The addresses are still compared, to say whether the domain
+points here.
+
+DNS is asked through the machine's own name servers, or the ones `--dns ADDR` names (repeat it
+for more; `IP` or `IP:PORT`). A caller never names one. The hosts file is never read: it is not
+DNS. When the system has no DNS settings and no `--dns` is given, the console still starts and
+setup says DNS cannot be asked, and why. One check asks nine questions (CNAME, SOA, A and AAAA for
+the domain and for the resolver, and TXT for the proof), and the name server follows a chain of
+CNAMEs with more. Each question has 3 seconds; a person may
+have DNS asked 30 times a minute and a domain 20 times, after which setup still shows the records
+to add and says, in `retry_after` and on the page, how many seconds to wait. Answers are used again
+for 2 seconds. An answer is data: every record is compared, then 16 of a kind at most are shown
+(with how many more there were), 300 characters each; control, bidirectional and zero-width
+characters are shown as `?`, each value is shown in quotation marks, and the page escapes it; it
+reaches no shell and no file name. A domain so long that `_ikigai-name.{host}` passes DNS's 253
+characters is told its name is too long, and nobody is asked.
+
+Going live by itself when the records are there, asking a domain's own name servers rather than a
+recursive resolver, and checking again later are not done yet: setup checks when it is asked.
 
 ### A name may be a row of a table
 
@@ -255,7 +316,11 @@ resolver.
 | A page on another site makes the browser at this machine change a name | the HTTP door answers only its own `Host` on loopback, a write must come from its own origin, and `If-Match` is refused | a program on this machine is the operator: it holds every domain |
 | Someone on the network reaches the HTTP door | it refuses to listen on any address but loopback | — |
 | A caller over QUIC reads or changes another's domain | grants are per domain, from the clients file; another domain answers exactly what one nobody added answers. Two tests prove it with a caller's own grants: one takes the HTTP door's routes and screens from the code and sends every method, the other takes every name the kernel binds (`kernel.entries()`, which the QUIC door answers) and asks it with every verb, with arguments and without. Each answer, status and words, is compared with a domain nobody added once the host is replaced, and the other domain's registry and `change.jsonl` are the same bytes afterwards | — |
-| A caller uses the console's DNS to look up another host (one inside this network, say) | asking where a host points is granted host by host: a caller's own domains and the resolver's host, and nothing for a caller with no domains; any other host is refused | the caller learns where its own domains and the resolver point, which DNS tells anybody |
+| Someone adds a domain they do not control, or claims one another person proved | the TXT record at `_ikigai-name.{host}` holds a value made for that domain and that person from a key only the console reads; a value for one person proves nothing for another, and nobody can make one without the key | setup says whether it is there; going live is still the operator's decision |
+| A caller makes the console a DNS amplifier, or floods a name server through it | 30 checks a minute per person, 20 per domain, answers used again for 2 seconds, a 3-second deadline for each question, and only a domain the caller reads is asked about | a check is nine questions, more with a chain of CNAMEs; a caller with many domains asks for each. A domain shared by several callers shares its 20 checks: one reader can use them up for the others for a minute |
+| A DNS answer carries markup, a huge record or control characters | an answer is data: bounded to 16 records of 300 characters, control characters replaced, escaped on the page, never a file name or a command | — |
+| A caller points the console at a name server of its choosing | the name servers are the machine's or `--dns`; no argument names one | the operator's resolver is trusted for what it answers |
+| A caller uses the console's DNS to look up another host (one inside this network, say) | asking where a host points is granted host by host: a caller's own domains and the resolver's host, and nothing for a caller with no domains; any other host is refused. A caller's own domain may be a CNAME for a name inside this network: then setup and the address resource give the CNAME and no address, and the addresses only decide whether the domain points here. The hosts file is never read | the caller learns whether its CNAME's addresses are the resolver's, and what its own domains' CNAMEs name |
 | A stolen client certificate and key | the operator removes the caller from the clients file: refused at its next connection, and cut off within five minutes | what it changed before; the history names it, and each change can be undone |
 | A caller backdates a change in the history | the time is this program's own on the QUIC door | — |
 | The resolver is taken over | it runs as its own user, and may write only its counts | it may answer wrongly while it runs; the registry is untouched |
@@ -265,8 +330,9 @@ resolver.
 | A crash mid-write | prepared files, a record, then renames, finished or undone at the next start | see "Where it keeps things" |
 | A hand edit of a file | shown on every open page, with a new version | a window of microseconds before a rename, said above |
 
-Not covered here: a person's sign-in, signed requests, limits on how often a caller may write,
-and proof that a domain is yours beyond its DNS address.
+Not covered here: a person's sign-in, signed requests, and limits on how often a caller may
+write. Nothing records who asked about which domain: the counts behind the limits are kept in
+memory for a minute, and the answers kept for 2 seconds hold names and records, never a caller.
 
 ## Who may do what
 
@@ -291,7 +357,8 @@ domain holds none.
 
 ## Not here yet
 
-Sign-in and roles, proof that a domain is yours beyond its DNS address, signed requests from
+Sign-in and roles, going live by itself once a domain's records are there, asking a domain's own
+name servers, checking a domain again later, signed requests from
 programs over HTTP (a program on another machine has the QUIC door), counts of use, removing a domain, and changing a resolver's domains without a restart.
 A change to a domain of some thousands of names is slow, because the whole registry is checked.
 `?description` gives a write as POST where the address takes PUT, and does not list the 409.

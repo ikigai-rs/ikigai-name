@@ -139,6 +139,8 @@ pub fn grants(client: &Client, resolver: &str) -> Capability {
     for host in &client.write {
         scopes.push(format!("{CAP_WRITE}{host}"));
     }
+    // The caller is named by the QUIC door, which mints the session's `principal` into the
+    // capability (`Session::authority`): a domain's proof is made for them from that.
     Capability::scoped(scopes)
 }
 

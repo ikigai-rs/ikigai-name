@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use ikigai_core::{ArgRef, Capability, Error, Iri, Kernel, ListenSpec, Request, Verb};
 use ikigai_name::registry::Registry;
+use ikigai_name_console::dns::Records;
 use ikigai_name_console::store::{Answer, Proposal, Resolved, Store};
 use ikigai_name_console::{data, door, kernel, look::Look};
 use serde_json::{json, Value};
@@ -31,12 +32,16 @@ fn dir() -> Dir {
 }
 
 fn lookup() -> data::Lookup {
-    Arc::new(|host| {
+    Arc::new(|host, _| {
         Box::pin(async move {
-            // The resolver and HOST share an address; nothing else has one.
-            match host.as_str() {
-                "resolver.example" | HOST => vec!["192.0.2.7".parse().unwrap()],
-                _ => Vec::new(),
+            // The resolver and HOST share an address; nothing else has one, and nothing holds
+            // a TXT record.
+            Records {
+                addresses: match host.as_str() {
+                    "resolver.example" | HOST => vec!["192.0.2.7".parse().unwrap()],
+                    _ => Vec::new(),
+                },
+                ..Records::default()
             }
         })
     })
@@ -830,7 +835,10 @@ async fn setup_says_what_is_missing() {
     )
     .await
     .unwrap();
-    assert_eq!(set["ok"], true);
+    // Pointed and live, and still not set up: nothing proves the domain is the caller's.
+    assert_eq!(set["points"]["ok"], true);
+    assert_eq!(set["proof"]["says"], "missing");
+    assert_eq!(set["ok"], false);
     let set = ask(
         &kernel,
         &owner(OTHER),
@@ -841,7 +849,59 @@ async fn setup_says_what_is_missing() {
     .await
     .unwrap();
     assert_eq!(set["address"]["ok"], false);
-    assert_eq!(set["record"]["value"], "resolver.example.");
+    assert_eq!(set["records"][0]["value"], "resolver.example.");
+}
+
+#[tokio::test]
+async fn a_domain_the_caller_may_not_read_asks_dns_nothing_and_is_not_found() {
+    let dir = dir();
+    let store = Arc::new(Store::open(&dir.0).unwrap());
+    for host in [HOST, OTHER] {
+        store.put_domain(host, None, AT, "test").unwrap();
+    }
+    let asked = Arc::new(AtomicU32::new(0));
+    let counted = asked.clone();
+    let lookup: data::Lookup = Arc::new(move |_, _| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Records::default() })
+    });
+    let kernel = kernel(store, Look::default(), "resolver.example".into(), lookup);
+    let theirs = ask(
+        &kernel,
+        &owner(HOST),
+        Verb::Source,
+        &domain(OTHER, ":setup"),
+        &[],
+    )
+    .await;
+    let nobodys = ask(
+        &kernel,
+        &owner(HOST),
+        Verb::Source,
+        &domain("nobody.example", ":setup"),
+        &[],
+    )
+    .await;
+    let said = |r: &Result<Value, Error>| match r {
+        Err(Error::NotFound(m)) => m.replace(OTHER, "X").replace("nobody.example", "X"),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(said(&theirs), said(&nobodys));
+    assert_eq!(asked.load(Ordering::SeqCst), 0, "no DNS question was asked");
+    ask(
+        &kernel,
+        &owner(HOST),
+        Verb::Source,
+        &domain(HOST, ":setup"),
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        asked.load(Ordering::SeqCst),
+        3,
+        "its own domain asks three names"
+    );
 }
 
 // ---- over the door ----------------------------------------------------------------------
@@ -3009,4 +3069,82 @@ async fn every_name_the_kernel_binds_keeps_one_domains_caller_out_of_another() {
     }
     assert!(walked > 1000, "{walked}");
     assert!(before == other_on_disk(&dir, &store), "OTHER changed");
+}
+
+#[tokio::test]
+async fn an_address_behind_a_cname_to_another_name_is_never_said() {
+    let dir = dir();
+    let store = Arc::new(Store::open(&dir.0).unwrap());
+    store.put_domain(HOST, None, AT, "test").unwrap();
+    // HOST is the caller's own, and a CNAME for a name inside the machine's network.
+    let lookup: data::Lookup = Arc::new(|host, _| {
+        Box::pin(async move {
+            match host.as_str() {
+                HOST => Records {
+                    cname: vec!["metadata.internal.example".into()],
+                    addresses: vec!["10.9.8.7".parse().unwrap()],
+                    ..Records::default()
+                },
+                _ => Records {
+                    addresses: vec!["192.0.2.7".parse().unwrap()],
+                    ..Records::default()
+                },
+            }
+        })
+    });
+    let kernel = kernel(store, Look::default(), "resolver.example".into(), lookup);
+    let at = format!("{}{HOST}", data::ADDRESS);
+    let found = ask(&kernel, &owner(HOST), Verb::Source, &at, &[])
+        .await
+        .unwrap();
+    assert!(!found.to_string().contains("10.9.8.7"), "{found}");
+    assert_eq!(found["cname"][0], "metadata.internal.example");
+    let set = ask(
+        &kernel,
+        &owner(HOST),
+        Verb::Source,
+        &domain(HOST, ":setup"),
+        &[],
+    )
+    .await
+    .unwrap();
+    assert!(!set.to_string().contains("10.9.8.7"), "{set}");
+    assert_eq!(set["points"]["ok"], false);
+}
+
+#[tokio::test]
+async fn with_no_dns_settings_setup_says_it_cannot_ask_and_why() {
+    let dir = dir();
+    let store = Arc::new(Store::open(&dir.0).unwrap());
+    store.put_domain(HOST, None, AT, "test").unwrap();
+    // What `system_lookup` gives when the system has no DNS settings and no --dns is named.
+    let lookup = ikigai_name_console::dns::unable("no /etc/resolv.conf".into());
+    let kernel = kernel(store, Look::default(), "resolver.example".into(), lookup);
+    let set = ask(
+        &kernel,
+        &owner(HOST),
+        Verb::Source,
+        &domain(HOST, ":setup"),
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(set["proof"]["says"], "unknown", "{set}");
+    assert_eq!(set["points"]["says"], "unknown", "{set}");
+    assert!(
+        set["failed"][0]
+            .as_str()
+            .unwrap()
+            .contains("DNS cannot be asked: no /etc/resolv.conf"),
+        "{set}"
+    );
+    // The page says why too, and who can mend it: waiting a minute does not.
+    let view = format!("urn:iki:ui:screen:name:name-console~setup~{HOST}");
+    let page = ask(&kernel, &owner(HOST), Verb::Source, &view, &[])
+        .await
+        .unwrap()
+        .to_string();
+    assert!(page.contains("no /etc/resolv.conf"), "{page}");
+    assert!(page.contains("--dns"), "{page}");
+    assert!(!page.contains("Check again in a minute"), "{page}");
 }

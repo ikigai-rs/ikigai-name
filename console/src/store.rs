@@ -1377,6 +1377,11 @@ impl Store {
         Ok(store)
     }
 
+    /// The console's own folder, which the resolver never reads.
+    pub fn own_dir(&self) -> PathBuf {
+        self.root.join("console")
+    }
+
     fn registry_path(&self, host: &str) -> PathBuf {
         self.root.join("domain").join(host).join("registry.json")
     }
