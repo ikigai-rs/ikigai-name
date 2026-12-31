@@ -3094,12 +3094,20 @@ async fn an_address_behind_a_cname_to_another_name_is_never_said() {
     });
     let kernel = kernel(store, Look::default(), "resolver.example".into(), lookup);
     let at = format!("{}{HOST}", data::ADDRESS);
-    let found = ask(&kernel, &owner(HOST), Verb::Source, &at, &[]).await.unwrap();
-    assert!(!found.to_string().contains("10.9.8.7"), "{found}");
-    assert_eq!(found["cname"][0], "metadata.internal.example");
-    let set = ask(&kernel, &owner(HOST), Verb::Source, &domain(HOST, ":setup"), &[])
+    let found = ask(&kernel, &owner(HOST), Verb::Source, &at, &[])
         .await
         .unwrap();
+    assert!(!found.to_string().contains("10.9.8.7"), "{found}");
+    assert_eq!(found["cname"][0], "metadata.internal.example");
+    let set = ask(
+        &kernel,
+        &owner(HOST),
+        Verb::Source,
+        &domain(HOST, ":setup"),
+        &[],
+    )
+    .await
+    .unwrap();
     assert!(!set.to_string().contains("10.9.8.7"), "{set}");
     assert_eq!(set["points"]["ok"], false);
 }

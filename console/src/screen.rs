@@ -1022,7 +1022,12 @@ async fn setup(inv: &Invocation<'_>, host: &str) -> Result<Node, Error> {
     };
     let plain = |v: &Value| -> String {
         v.as_array()
-            .map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", "))
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
             .unwrap_or_default()
     };
     let asked = set["asked"] != false;
@@ -1060,7 +1065,11 @@ async fn setup(inv: &Invocation<'_>, host: &str) -> Result<Node, Error> {
         quoted(&address["found"], &address["more"], "no address")
     };
     let wanted = plain(&address["wanted"]);
-    let wanted = if wanted.is_empty() { "the resolver's addresses".to_string() } else { wanted };
+    let wanted = if wanted.is_empty() {
+        "the resolver's addresses".to_string()
+    } else {
+        wanted
+    };
     let top = &points["zone_top"];
     let pointed = match s(points, "says") {
         "ok" => "Done".to_string(),

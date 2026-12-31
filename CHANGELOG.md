@@ -15,10 +15,19 @@
   question has a 3-second deadline; a person may have DNS asked 30 times a minute and a domain 20,
   and past that setup answers `asked: false` and `retry_after` in seconds; answers are used again
   for 2 seconds, since a page is drawn from the resource more than once. An answer is data: at
-  most 16 records of a kind, 300 characters each, control characters replaced, escaped on the
-  page. A caller who may not read a domain gets the 404 of a domain nobody added, and DNS is not
+  most 16 records of a kind shown, after every one is compared, with how many more there were;
+  300 characters each; control, bidirectional and zero-width characters replaced; each value in
+  quotation marks and escaped on the page. At a zone's top `records` gives one A or AAAA row for
+  each of the resolver's addresses; when the top is not known (`points.zone_top` null: not asked,
+  no answer, or a failed SOA question) it gives both choices, each saying `when`. A domain that is
+  a CNAME for any name but the resolver has its addresses left out of setup and the address
+  resource, as that name may be inside this machine's network; a chain of CNAMEs that reaches the
+  resolver's addresses is right. The hosts file is never read. `proof-key` is written whole with
+  mode 0600 and checked at the start: wrong length or readable by others stops the console with
+  one sentence. With no DNS settings and no `--dns`, the console starts and setup says it cannot
+  ask. A domain whose proof name passes 253 characters is told it is too long. A caller who may not read a domain gets the 404 of a domain nobody added, and DNS is not
   asked. Nothing is kept about who asked: counts live in memory for a minute.
-  **Changed:** a domain whose CNAME or addresses were right is no longer `ok` until its TXT
+  **Changed:** `setup`'s `record` is now `records`, a list; a domain whose CNAME or addresses were right is no longer `ok` until its TXT
   record is there; `ikigai_name_console::data::Lookup` takes a name and what to ask and answers
   `dns::Records`; `system_lookup` takes the name servers and can fail.
 

@@ -139,10 +139,9 @@ pub fn grants(client: &Client, resolver: &str) -> Capability {
     for host in &client.write {
         scopes.push(format!("{CAP_WRITE}{host}"));
     }
-    // The caller is named on its capability too, so a domain's proof is made for them.
-    let all = Capability::scoped(scopes);
-    all.with_principal(&format!("{PRINCIPAL}{}", client.name))
-        .unwrap_or(all)
+    // The caller is named by the QUIC door, which mints the session's `principal` into the
+    // capability (`Session::authority`): a domain's proof is made for them from that.
+    Capability::scoped(scopes)
 }
 
 /// The session of the listed caller whose certificate this is, or `None` to refuse it.
@@ -367,14 +366,6 @@ mod tests {
             write: BTreeSet::new(),
         };
         let cap = grants(&client, "resolver.example");
-        // It is named, so a proof could be made for it, and may do nothing else.
-        let scopes = cap.scopes().cloned().unwrap_or_default();
-        assert!(
-            scopes
-                .iter()
-                .all(|s| s.starts_with("urn:cap:principal") || !s.starts_with("urn:cap:name")),
-            "{scopes:?}"
-        );
-        assert!(scopes.len() <= 1, "{scopes:?}");
+        assert_eq!(cap.scopes().map(|s| s.len()), Some(0), "{:?}", cap.scopes());
     }
 }

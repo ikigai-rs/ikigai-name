@@ -15,10 +15,16 @@ report a barrier. It is not a conformance claim.
 
 - **Pages**: domains, one domain, one name, a trial, trying a name, the history, one change, the
   setup, and the error page.
-- **The setup page** says three steps in a table, each in words: done, missing, wrong (with what
-  DNS holds, as text), not known yet (with why), or not checked because DNS was asked too often
-  (with the seconds to wait). The records to add are a table of type, name and value, plain text
-  to select and copy. Nothing on it is said by color alone.
+- **The setup page** says three steps in a table, each in words, with what to do: done; missing
+  (add the record below); wrong, with what DNS holds, each value in quotation marks and hidden
+  characters shown as `?` (change it, or remove it and add the record below; a TXT record reached
+  through a CNAME says the CNAME was found); not known, in one sentence (DNS did not answer in
+  time, or refused); too long (the name passes DNS's 253 characters); or not checked because DNS
+  was asked too often (with the seconds to wait). The records to add are a table of type, name,
+  value and when to add each, plain text to select and copy; when it is not known whether the
+  domain is a zone's top, both choices are rows and a sentence says which applies when. One
+  sentence says that a DNS service which adds the domain by itself wants only `_ikigai-name`.
+  Nothing on it is said by color alone.
 - **Refusals**: a form refused at its trial comes back filled in, with the reason at the field and
   above the form.
 - **Terminal text**: the start line, the usage, and why it did not start. With `--quic`, a second
@@ -49,7 +55,9 @@ report a barrier. It is not a conformance claim.
 | Typed text is never read as markup | Pass | `tests/console.rs` |
 | A DNS answer is never read as markup, and a long one is cut | Pass | `tests/dns.rs`, `a_wrong_record_says_what_was_found_escaped_and_bounded` |
 | The setup page says each state in words | Pass | `tests/dns.rs`: missing, wrong, not known yet, set up, and asked too often |
-| axe-core on the new setup page | Blocked | the Playwright run in `tests/browser/` was not run for this change |
+| Hidden characters in a DNS answer are shown, and each value is quoted | Pass | `dns::tests::hidden_characters_are_shown_as_marks`; `tests/dns.rs`, `the_proof_is_compared_exactly_after_forty_other_records` |
+| The setup page says what to do in each state, in words | Pass | `tests/dns.rs`: `a_failed_question_is_not_known_never_missing`, `a_txt_record_reached_through_a_cname_is_not_accepted`, `a_name_too_long_for_its_proof_is_said_so_and_never_asked`, `a_failed_soa_question_leaves_the_top_not_known_and_shows_both_choices` |
+| axe-core on the new setup page | Blocked | this machine has no JavaScript runtime (no node, deno or bun) to drive `tests/browser/console.mjs`; Playwright's Chromium and axe-core 4.13.0 are in its caches, but nothing here can load them |
 | Keyboard only, every task | Blocked | no person has done it yet |
 | VoiceOver, NVDA, Orca | Blocked | no person has used a screen reader on it yet |
 | 200% text and 400% zoom | Blocked | no person has done it yet |

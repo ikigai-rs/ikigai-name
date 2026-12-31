@@ -431,14 +431,20 @@ mod tests {
         }
         let wait = limits.take("ann", "another.example").unwrap_err();
         assert!((1..=61).contains(&wait), "{wait}");
-        assert!(limits.take("bob", "another.example").is_ok(), "another person may ask");
+        assert!(
+            limits.take("bob", "another.example").is_ok(),
+            "another person may ask"
+        );
     }
 
     #[test]
     fn one_domain_is_limited_across_people() {
         let limits = Limits::default();
         for i in 0..PER_DOMAIN {
-            assert!(limits.take(&format!("p{i}"), "shared.example").is_ok(), "{i}");
+            assert!(
+                limits.take(&format!("p{i}"), "shared.example").is_ok(),
+                "{i}"
+            );
         }
         assert!(limits.take("someone", "shared.example").is_err());
     }
@@ -461,11 +467,18 @@ mod tests {
         let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
         assert_eq!(fs::metadata(&path).unwrap().len(), 32);
-        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "no file left behind");
+        assert_eq!(
+            fs::read_dir(&dir).unwrap().count(),
+            1,
+            "no file left behind"
+        );
         assert_eq!(Proofs::open(&dir).unwrap().value("a.example", "ann"), first);
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
         let said = Proofs::open(&dir).err().unwrap();
-        assert!(said.contains("proof-key") && said.contains("chmod 600"), "{said}");
+        assert!(
+            said.contains("proof-key") && said.contains("chmod 600"),
+            "{said}"
+        );
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         fs::write(&path, b"short").unwrap();
         let said = Proofs::open(&dir).err().unwrap();
