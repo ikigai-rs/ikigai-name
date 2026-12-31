@@ -12,7 +12,7 @@ claim. Adapted from the [ACCESSIBILITY.md template](https://github.com/mgifford/
 | Status | Evaluation in progress. No conformance claim. |
 | Owner | the maintainers of this repository |
 | Report a barrier | [a GitHub issue](https://github.com/ikigai-rs/ikigai-name/issues/new?labels=accessibility) with the `accessibility` label; anything security-sensitive through [private vulnerability reporting](https://github.com/ikigai-rs/ikigai-name/security/advisories/new) |
-| Last reviewed | 2026-12-29 |
+| Last reviewed | 2026-12-31 |
 
 The names console is a program of its own and has its own statement:
 [console/ACCESSIBILITY.md](console/ACCESSIBILITY.md).
@@ -359,3 +359,4 @@ you are comfortable sharing them. Anything security-sensitive goes through
 | 2026-11-26 | The `--history` refusals: an unknown kind, a build without the feature, a site that is not the top of a repository, a host that is not Unix, a git that times out, and a read past the 4 in flight. Plain text and refusals only; the page is unchanged. `tests/history_http.rs` checks the unknown kind's and the missing `.git`'s sentences and exit status; the server's unit tests check the timeout's and the busy read's sentences, statuses and `Retry-After`. The no-feature and non-Unix sentences are not exercised: CI builds every feature, on Linux. |
 | 2026-12-01 | A redirect namespace answers its redirect whatever `Accept` asks (ledger #3774): `Accept: application/rdf+xml` on a redirect path no longer gets the 406 sentence naming Turtle and HTML, which told a client to ask for a representation the path does not have. No new words; a hosted namespace's 406 is unchanged. `tests/server_http.rs` `a_redirect_ignores_accept` and `tests/tenancy_http.rs` `a_redirect_ignores_accept_on_its_own_tenant_alone` check status, `Location` and the unchanged refusals, with no assistive technology. |
 | 2026-12-31 | The server's start line names the address it bound, printed after it binds, so `--listen 127.0.0.1:0` names the real port, and the certificate permission's `--ask-listen` address likewise (ledger #5524). Same words otherwise. Every server test reads the port from this line through `tests/support/ready.rs`; no terminal assistive-technology evaluation. |
+| 2026-12-31 | The [console's export](console/ACCESSIBILITY.md#what-people-read) names the archive format on History and names an unreadable file in words (ledger #5477). The console statement records the wording, browser results and unrun checks. The resolver's output is unchanged. |

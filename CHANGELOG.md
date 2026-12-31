@@ -2,6 +2,12 @@
 
 ## Unreleased (0.11.0)
 
+- **Move a domain to another server** (ledger #5477). The console's History page and
+  `urn:name:domain:name:{host}:export` now return a repeatable tar archive with the domain's
+  registry, tables, documents, state and change history. An unreadable table or document
+  stops the export and is named in the refusal. The same read grant applies. Programs that
+  parse the previous JSON response must request `application/json` with `Accept` or `as`.
+
 - **The server's start line names the address it bound** (ledger #5524). The server binds its
   listener before it prints `ikigai-name-server: ADDR → …`, and ADDR is the address bound, so
   with `--listen 127.0.0.1:0` the line names the port the system picked; `certificate permission

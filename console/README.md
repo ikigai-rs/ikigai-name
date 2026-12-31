@@ -29,7 +29,7 @@ operator listed, and only to the domains listed beside it. See
 
 ## The API
 
-The API is the same resources the pages show. A browser gets a page; a program gets JSON.
+The API is the same resources the pages show. Except for export, a browser gets a page and a program gets JSON.
 `?description` on any address answers its OpenAPI description.
 
 | address | methods | what it is |
@@ -43,7 +43,7 @@ The API is the same resources the pages show. A browser gets a page; a program g
 | `/domain/name/{host}/trial` | GET | what a change would do; writes nothing. `asked` lists the names people already asked for (the resolver's `seen/` sets, kept with `--count-names`) that would answer differently: the first 100, and all of them counted in `asked_count`. A name people asked for that answered 404 is not among them yet (ledger #5464) |
 | `/domain/name/{host}/resolution` | GET | what the resolver answers for a name once the domain is live |
 | `/domain/name/{host}/setup` | GET | what is done and what is missing |
-| `/domain/name/{host}/export` | GET | the registry and the whole history |
+| `/domain/name/{host}/export` | GET | [a tar archive of the domain](#moving-a-domain), or the original JSON on request |
 
 ```sh
 N=http://127.0.0.1:1072/domain/name/id.example.org
@@ -76,7 +76,7 @@ DIR/console/{host}/change.jsonl     its history, one change a line
 DIR/console/proof-key               the key every domain's proof is made from (mode 0600)
 ```
 
-Point the resolver at a domain with `--tenant {host}=DIR/domain/{host}`. The registry is the
+Point the resolver at a domain with `--root DIR/domain --tenant {host}`. The registry is the
 resolver's own format, so a domain set up by hand appears in the console, and entries the console
 does not manage (a hosted vocabulary, rewrite rules) are shown and left alone. A table of names
 is managed: see below.
@@ -90,6 +90,41 @@ old registry, or the new one with its record. One console holds a folder at a ti
 **You may edit a registry by hand while the console runs.** Open pages show the edit. The name gets
 a new version, so nobody writes over it without having seen it, and the next change to that name
 keeps what you wrote as its "before". The history does not say who edited the file, or when.
+
+### Moving a domain
+
+On **History**, choose **Download the domain and its history (tar archive)**. The resource
+`urn:name:domain:name:{host}:export` needs the same `urn:cap:name:domain:read:{host}` grant as
+before. Keep the archive private. It includes private namespaces and who made each change.
+It leaves out counts, visitors, the console proof key and other domains.
+
+For example, with the console on its default port, use an empty destination and the same host.
+
+```sh
+curl --fail --output names.tar http://127.0.0.1:1072/domain/name/id.example.org/export
+mkdir restored
+tar -xf names.tar -C restored
+ikigai-name-server --root restored/domain --tenant id.example.org
+```
+
+The resolver reads `restored/domain/id.example.org/registry.json` and its tables and documents.
+Run `ikigai-name-console restored` to use the domain record and complete change history under
+`restored/console/id.example.org/`. The same changes give the same versions and can be undone.
+For repository-backed documents use the same `--git` settings. The archive holds the saved
+document, its status when present, and the shapes. Configure credentials separately. The
+console history covers console changes. A separate Git repository for `--history git` and
+external services such as upstream resolvers remain separate dependencies.
+
+Only regular files at relative paths are included. The archive is byte-for-byte repeatable
+when the domain is unchanged. The console waits for its own writes. Avoid hand edits and
+repository refreshes during export. If a table or document cannot be read locally, is linked,
+or exceeds its limit, the export names it and sends no archive. Correct the file or registry
+entry and try again.
+
+**Upgrading a JSON client.** A caller that leaves the type open now gets `application/x-tar`.
+Before parsing the response as JSON, request `Accept: application/json` over HTTP or pass
+`as=application/json` to the resource. This keeps the original `domain`, `registry` and `change`
+fields. That response contains references to tables and documents without their file contents.
 
 ### Proving a domain is yours
 
@@ -156,9 +191,8 @@ An entry such as `{"prefix": "id", "strategy": "redirect", "names": "exact", "ta
 "urn:file:id.names.json"}` gives each name below `id` the answer of its row in
 `DIR/domain/{host}/id.names.json` (the resolver's table of names). The console reads, changes,
 tries and undoes those names exactly as it does names that are entries of their own, through
-the same addresses and in the same history: a caller does not see which a name is. The export
-does not carry a table's rows yet: it is the registry and the history. A
-changed row is written to the table and the registry is left as it is. A table that is not a
+the same addresses and in the same history: a caller does not see which a name is. The archive carries
+the table once even when several entries share it. A changed row is written to the table and the registry is left as it is. A table that is not a
 `urn:file:` file of the domain's folder, that is missing, or that the resolver would refuse is
 left alone, as before.
 
