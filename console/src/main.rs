@@ -102,6 +102,10 @@ async fn run(o: Options) -> Result<(), String> {
         None => Look::default(),
     };
     let store = Arc::new(Store::open(&o.dir).map_err(|e| e.to_string())?);
+    // The key every proof is made from is read now: a broken one stops the console here.
+    std::fs::create_dir_all(store.own_dir())
+        .map_err(|e| format!("{}: {e}", store.own_dir().display()))?;
+    ikigai_name_console::dns::Proofs::open(&store.own_dir())?;
     let listener = tokio::net::TcpListener::bind(&o.listen)
         .await
         .map_err(|e| format!("{}: {e}", o.listen))?;

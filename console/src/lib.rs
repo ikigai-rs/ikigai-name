@@ -54,5 +54,13 @@ pub fn kernel(
 
 /// DNS through the machine's own name servers, or `servers` when the operator names them.
 pub fn system_lookup(servers: &[std::net::SocketAddr]) -> Result<data::Lookup, String> {
-    dns::resolver(servers)
+    match dns::resolver(servers) {
+        Ok(lookup) => Ok(lookup),
+        // No DNS settings and no --dns: the console starts, and setup says it cannot ask.
+        Err(why) if servers.is_empty() => {
+            eprintln!("ikigai-name-console: DNS cannot be asked: {why}; name a server with --dns");
+            Ok(dns::unable(why))
+        }
+        Err(why) => Err(why),
+    }
 }

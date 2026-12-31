@@ -849,7 +849,7 @@ async fn setup_says_what_is_missing() {
     .await
     .unwrap();
     assert_eq!(set["address"]["ok"], false);
-    assert_eq!(set["record"]["value"], "resolver.example.");
+    assert_eq!(set["records"][0]["value"], "resolver.example.");
 }
 
 #[tokio::test]
@@ -3069,4 +3069,37 @@ async fn every_name_the_kernel_binds_keeps_one_domains_caller_out_of_another() {
     }
     assert!(walked > 1000, "{walked}");
     assert!(before == other_on_disk(&dir, &store), "OTHER changed");
+}
+
+#[tokio::test]
+async fn an_address_behind_a_cname_to_another_name_is_never_said() {
+    let dir = dir();
+    let store = Arc::new(Store::open(&dir.0).unwrap());
+    store.put_domain(HOST, None, AT, "test").unwrap();
+    // HOST is the caller's own, and a CNAME for a name inside the machine's network.
+    let lookup: data::Lookup = Arc::new(|host, _| {
+        Box::pin(async move {
+            match host.as_str() {
+                HOST => Records {
+                    cname: vec!["metadata.internal.example".into()],
+                    addresses: vec!["10.9.8.7".parse().unwrap()],
+                    ..Records::default()
+                },
+                _ => Records {
+                    addresses: vec!["192.0.2.7".parse().unwrap()],
+                    ..Records::default()
+                },
+            }
+        })
+    });
+    let kernel = kernel(store, Look::default(), "resolver.example".into(), lookup);
+    let at = format!("{}{HOST}", data::ADDRESS);
+    let found = ask(&kernel, &owner(HOST), Verb::Source, &at, &[]).await.unwrap();
+    assert!(!found.to_string().contains("10.9.8.7"), "{found}");
+    assert_eq!(found["cname"][0], "metadata.internal.example");
+    let set = ask(&kernel, &owner(HOST), Verb::Source, &domain(HOST, ":setup"), &[])
+        .await
+        .unwrap();
+    assert!(!set.to_string().contains("10.9.8.7"), "{set}");
+    assert_eq!(set["points"]["ok"], false);
 }

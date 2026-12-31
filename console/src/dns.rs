@@ -15,7 +15,9 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use hickory_resolver::config::{ConnectionConfig, NameServerConfig, ResolverConfig, ResolverOpts};
+use hickory_resolver::config::{
+    ConnectionConfig, NameServerConfig, ResolveHosts, ResolverConfig, ResolverOpts,
+};
 use hickory_resolver::net::runtime::TokioRuntimeProvider;
 use hickory_resolver::proto::rr::{RData, RecordType};
 use hickory_resolver::TokioResolver;
@@ -52,7 +54,8 @@ pub struct Records {
     /// Each TXT record, its strings joined.
     pub txt: Vec<String>,
     /// Whether the name holds an SOA record: the top of a zone, where a CNAME cannot be.
-    pub zone_top: bool,
+    /// `None` when that is not known: the SOA question failed, or had no answer in time.
+    pub zone_top: Option<bool>,
     /// A question that had no answer in time, or failed, in words.
     pub failed: Vec<String>,
 }
@@ -93,14 +96,7 @@ pub fn resolver(servers: &[SocketAddr]) -> Result<Lookup, String> {
             TokioRuntimeProvider::default(),
         )
     };
-    let mut opts = ResolverOpts::default();
-    opts.timeout = DEADLINE;
-    opts.attempts = 1;
-    // The page is watched while a record is being made: every check asks again.
-    opts.cache_size = 0;
-    opts.ndots = 0;
-    opts.edns0 = true;
-    *builder.options_mut() = opts;
+    *builder.options_mut() = options();
     let resolver = Arc::new(builder.build().map_err(|e| e.to_string())?);
     // The questions and their deadlines run on the runtime that made the resolver: a kernel may
     // poll an endpoint where tokio's timers do not, and a deadline that never fires is none.
@@ -116,6 +112,34 @@ pub fn resolver(servers: &[SocketAddr]) -> Result<Lookup, String> {
             })
         })
     }))
+}
+
+/// The options every lookup is made with.
+pub fn options() -> ResolverOpts {
+    let mut opts = ResolverOpts::default();
+    opts.timeout = DEADLINE;
+    opts.attempts = 1;
+    // The page is watched while a record is being made: every check asks again.
+    opts.cache_size = 0;
+    opts.ndots = 0;
+    opts.edns0 = true;
+    // The hosts file is not DNS: what it says about a name proves nothing about the domain.
+    opts.use_hosts_file = ResolveHosts::Never;
+    opts
+}
+
+/// A lookup that asks nothing and says why: the system has no DNS settings, and the operator
+/// named no name server. The console still starts; setup says it cannot ask.
+pub fn unable(why: String) -> Lookup {
+    Arc::new(move |_name: String, _ask: Ask| {
+        let why = why.clone();
+        Box::pin(async move {
+            Records {
+                failed: vec![format!("DNS cannot be asked: {why}")],
+                ..Records::default()
+            }
+        })
+    })
 }
 
 async fn ask_all(resolver: &TokioResolver, name: &str, ask: Ask) -> Records {
@@ -138,6 +162,7 @@ async fn ask_all(resolver: &TokioResolver, name: &str, ask: Ask) -> Records {
         }
     });
     let mut found = Records::default();
+    let mut soa_answered = false;
     for (kind, answer) in futures::future::join_all(asked).await {
         let lookup = match answer {
             Err(_) => {
@@ -149,6 +174,7 @@ async fn ask_all(resolver: &TokioResolver, name: &str, ask: Ask) -> Records {
             }
             Ok(Err(e)) => {
                 if e.is_no_records_found() || e.is_nx_domain() {
+                    soa_answered |= kind == RecordType::SOA;
                     continue;
                 }
                 let said = if e.to_string().contains("timed out") {
@@ -161,6 +187,7 @@ async fn ask_all(resolver: &TokioResolver, name: &str, ask: Ask) -> Records {
             }
             Ok(Ok(lookup)) => lookup,
         };
+        soa_answered |= kind == RecordType::SOA;
         for record in lookup.answers() {
             let at_name = record
                 .name
@@ -173,7 +200,11 @@ async fn ask_all(resolver: &TokioResolver, name: &str, ask: Ask) -> Records {
                 RData::CNAME(c) if kind == RecordType::CNAME && at_name => found
                     .cname
                     .push(bounded(c.0.to_ascii().trim_end_matches('.'))),
-                RData::SOA(_) if kind == RecordType::SOA && at_name => found.zone_top = true,
+                RData::SOA(_) if kind == RecordType::SOA && at_name => found.zone_top = Some(true),
+                // A CNAME where a TXT record was asked for: the TXT found is another name's.
+                RData::CNAME(c) if kind == RecordType::TXT && at_name => found
+                    .cname
+                    .push(bounded(c.0.to_ascii().trim_end_matches('.'))),
                 RData::TXT(t) if kind == RecordType::TXT && at_name => {
                     let joined: Vec<u8> =
                         t.txt_data.iter().flat_map(|s| s.iter().copied()).collect();
@@ -183,21 +214,36 @@ async fn ask_all(resolver: &TokioResolver, name: &str, ask: Ask) -> Records {
             }
         }
     }
+    if kinds.contains(&RecordType::SOA) && found.zone_top.is_none() && soa_answered {
+        found.zone_top = Some(false);
+    }
     found.addresses.sort();
     found.addresses.dedup();
-    for list in [&mut found.cname, &mut found.txt] {
-        list.truncate(MOST_RECORDS);
-    }
-    found.addresses.truncate(MOST_RECORDS);
+    // Every record is kept: one DNS message bounds how many there are. What is shown is cut
+    // after it is compared, by [`shown`].
     found
 }
 
-/// `text` held to [`LONGEST`] characters, control characters shown as `?`.
+/// At most [`MOST_RECORDS`] of `all`, and how many more there were.
+pub fn shown<T: Clone>(all: &[T]) -> (Vec<T>, usize) {
+    let kept = all.iter().take(MOST_RECORDS).cloned().collect();
+    (kept, all.len().saturating_sub(MOST_RECORDS))
+}
+
+/// Whether `c` turns text around or hides in it: bidirectional controls and zero-width
+/// characters, which could make a value read as another.
+fn hidden(c: char) -> bool {
+    matches!(c,
+        '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}')
+}
+
+/// `text` held to [`LONGEST`] characters, control, bidirectional and zero-width characters
+/// shown as `?`.
 pub fn bounded(text: &str) -> String {
     let mut kept: String = text
         .chars()
         .take(LONGEST)
-        .map(|c| if c.is_control() { '?' } else { c })
+        .map(|c| if c.is_control() || hidden(c) { '?' } else { c })
         .collect();
     if text.chars().count() > LONGEST {
         kept.push('…');
@@ -215,31 +261,45 @@ pub struct Proofs {
 
 impl Proofs {
     /// The key in `dir`, made there when it is missing. Only the console's user may read it.
+    /// A key of the wrong length, or one others may read, is refused with one sentence that
+    /// names the file and what to do: it is said to the operator, never to a caller.
     pub fn open(dir: &Path) -> Result<Proofs, String> {
         let path = dir.join("proof-key");
         let mut key = [0u8; 32];
         match fs::File::open(&path) {
             Ok(mut file) => {
+                let meta = file
+                    .metadata()
+                    .map_err(|e| format!("{} cannot be read ({e}).", path.display()))?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mode = meta.permissions().mode() & 0o777;
+                    if mode & 0o077 != 0 {
+                        return Err(format!(
+                            "{} may be read by others (mode {mode:o}): run chmod 600 on it, \
+                             and if anyone else read it, remove it so a new one is made.",
+                            path.display()
+                        ));
+                    }
+                }
+                if meta.len() != key.len() as u64 {
+                    return Err(format!(
+                        "{} is {} bytes, not {}: restore it from a backup, or remove it so a \
+                         new one is made and each person adds their TXT record again.",
+                        path.display(),
+                        meta.len(),
+                        key.len()
+                    ));
+                }
                 file.read_exact(&mut key)
-                    .map_err(|e| format!("{}: {e}", path.display()))?;
+                    .map_err(|e| format!("{} cannot be read ({e}).", path.display()))?;
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 getrandom::fill(&mut key).map_err(|e| format!("no randomness: {e}"))?;
-                let mut options = OpenOptions::new();
-                options.write(true).create_new(true);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::OpenOptionsExt;
-                    options.mode(0o600);
-                }
-                let mut file = options
-                    .open(&path)
-                    .map_err(|e| format!("{}: {e}", path.display()))?;
-                file.write_all(&key)
-                    .and_then(|()| file.sync_all())
-                    .map_err(|e| format!("{}: {e}", path.display()))?;
+                write_key(&path, &key)?;
             }
-            Err(e) => return Err(format!("{}: {e}", path.display())),
+            Err(e) => return Err(format!("{} cannot be read ({e}).", path.display())),
         }
         Ok(Proofs { key })
     }
@@ -255,6 +315,33 @@ impl Proofs {
         let hex: String = sum[..16].iter().map(|b| format!("{b:02x}")).collect();
         format!("{PROOF_PREFIX}{hex}")
     }
+}
+
+/// Writes `key` to `path` whole or not at all: to a new file only the console's user may read,
+/// then renamed into place.
+fn write_key(path: &Path, key: &[u8]) -> Result<(), String> {
+    let said = |e: std::io::Error| format!("{} cannot be written ({e}).", path.display());
+    let fresh = path.with_extension(format!("new-{}", std::process::id()));
+    let _ = fs::remove_file(&fresh);
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let written = options.open(&fresh).and_then(|mut file| {
+        file.write_all(key)?;
+        file.sync_all()
+    });
+    if let Err(e) = written.and_then(|()| fs::rename(&fresh, path)) {
+        let _ = fs::remove_file(&fresh);
+        return Err(said(e));
+    }
+    if let Some(parent) = path.parent() {
+        let _ = fs::File::open(parent).and_then(|d| d.sync_all());
+    }
+    Ok(())
 }
 
 // ---- how often --------------------------------------------------------------------------
@@ -323,5 +410,66 @@ impl Recent {
     pub fn put(&self, name: &str, ask: Ask, found: &Records) {
         let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
         kept.insert((name.to_string(), ask), (Instant::now(), found.clone()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_hosts_file_is_not_dns() {
+        assert_eq!(options().use_hosts_file, ResolveHosts::Never);
+        assert_eq!(options().timeout, DEADLINE);
+    }
+
+    #[test]
+    fn one_person_is_limited_across_domains() {
+        let limits = Limits::default();
+        for i in 0..PER_PERSON {
+            assert!(limits.take("ann", &format!("d{i}.example")).is_ok(), "{i}");
+        }
+        let wait = limits.take("ann", "another.example").unwrap_err();
+        assert!((1..=61).contains(&wait), "{wait}");
+        assert!(limits.take("bob", "another.example").is_ok(), "another person may ask");
+    }
+
+    #[test]
+    fn one_domain_is_limited_across_people() {
+        let limits = Limits::default();
+        for i in 0..PER_DOMAIN {
+            assert!(limits.take(&format!("p{i}"), "shared.example").is_ok(), "{i}");
+        }
+        assert!(limits.take("someone", "shared.example").is_err());
+    }
+
+    #[test]
+    fn hidden_characters_are_shown_as_marks() {
+        let said = bounded("a\u{202E}b\u{200B}c\u{FEFF}d\u{2066}e");
+        assert_eq!(said, "a?b?c?d?e");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_key_is_made_whole_for_its_owner_alone_and_refused_when_others_may_read_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("name-key-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let first = Proofs::open(&dir).unwrap().value("a.example", "ann");
+        let path = dir.join("proof-key");
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(fs::metadata(&path).unwrap().len(), 32);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "no file left behind");
+        assert_eq!(Proofs::open(&dir).unwrap().value("a.example", "ann"), first);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        let said = Proofs::open(&dir).err().unwrap();
+        assert!(said.contains("proof-key") && said.contains("chmod 600"), "{said}");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(&path, b"short").unwrap();
+        let said = Proofs::open(&dir).err().unwrap();
+        assert!(said.contains("is 5 bytes, not 32"), "{said}");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

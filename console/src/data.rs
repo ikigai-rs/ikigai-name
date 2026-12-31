@@ -437,10 +437,14 @@ fn content(action: ActionSpec, summary: &str) -> ActionSpec {
 pub fn space(store: Arc<Store>, resolver: String, lookup: Lookup) -> EndpointSpace {
     let at = |tail: &str| template(&format!("{DOMAIN_NAME}{{host}}{tail}"));
     let dns = Arc::new(Dns {
-        proofs: Proofs::open(&store.own_dir()).map(Arc::new),
+        proofs: Proofs::open(&store.own_dir()).map(Arc::new).map_err(|e| {
+            // Said to the operator; a caller is told only that the key cannot be read.
+            eprintln!("ikigai-name-console: {e}");
+        }),
         limits: Limits::default(),
         recent: Recent::default(),
         lookup,
+        resolver: resolver.clone(),
     });
     EndpointSpace::new()
         .bind(Exact::new(DOMAIN), domains(store.clone()))
@@ -1110,10 +1114,26 @@ fn export(store: Arc<Store>) -> FnEndpoint {
 
 /// What the setup of a domain asks DNS with.
 pub(crate) struct Dns {
-    proofs: Result<Arc<Proofs>, String>,
+    proofs: Result<Arc<Proofs>, ()>,
     limits: Limits,
     recent: Recent,
     lookup: Lookup,
+    resolver: String,
+}
+
+/// Whether a CNAME at a name is the resolver's.
+fn is_resolver(cname: &[String], resolver: &str) -> bool {
+    cname.first().is_some_and(|c| c.eq_ignore_ascii_case(resolver))
+}
+
+/// What may be said of the addresses a host answers: none when it is a CNAME for anything but
+/// the resolver, for that name may be one inside the machine's own network.
+fn sayable(found: &Records, resolver: &str) -> Vec<IpAddr> {
+    if found.cname.is_empty() || is_resolver(&found.cname, resolver) {
+        found.addresses.clone()
+    } else {
+        Vec::new()
+    }
 }
 
 impl Dns {
@@ -1175,17 +1195,20 @@ fn setup(store: Arc<Store>, resolver: String, dns: Arc<Dns>) -> AsyncFnEndpoint 
             inv.depends_on(DOMAIN);
             let domain = store.domain(&host)?;
             let who = person(inv);
-            let proofs = dns.proofs.as_ref().map_err(|e| Error::Endpoint(e.clone()))?;
+            let proofs = dns.proofs.as_ref().map_err(|()| {
+                Error::Endpoint("the console's proof key cannot be read: the operator's log says why".into())
+            })?;
             let proof_name = format!("{}.{host}", crate::dns::PROOF_LABEL);
+            // DNS allows 253 characters in a name: a longer one is never asked about.
+            let too_long = proof_name.len() > 253;
             let value = proofs.value(&host, &who);
-            let names = [
-                (host.clone(), Ask::Points),
-                (resolver.clone(), Ask::Points),
-                (proof_name.clone(), Ask::Txt),
-            ];
+            let mut names = vec![(host.clone(), Ask::Points), (resolver.clone(), Ask::Points)];
+            if !too_long {
+                names.push((proof_name.clone(), Ask::Txt));
+            }
             let (asked, again) = match dns.ask(&who, &host, &names).await {
                 Ok(mut found) => {
-                    let txt = found.pop().unwrap_or_default();
+                    let txt = if too_long { Records::default() } else { found.pop().unwrap_or_default() };
                     let wanted = found.pop().unwrap_or_default();
                     let at = found.pop().unwrap_or_default();
                     (Some((at, wanted, txt)), None)
@@ -1194,43 +1217,72 @@ fn setup(store: Arc<Store>, resolver: String, dns: Arc<Dns>) -> AsyncFnEndpoint 
             };
             let (at, wanted, txt) = asked.clone().unwrap_or_default();
             let failed = asked.is_none();
-            let proved = txt.txt.iter().any(|t| t.trim() == value);
-            let cname_ok = at
-                .cname
-                .iter()
-                .any(|c| c.eq_ignore_ascii_case(&resolver));
+            // Every record is compared, then what is shown is cut.
+            let proved = !too_long && txt.txt.iter().any(|t| *t == value);
+            let cname_ok = is_resolver(&at.cname, &resolver);
+            // Every address found is one of the resolver's: right, through any chain of CNAMEs.
             let address_ok = !at.addresses.is_empty()
                 && at.addresses.iter().all(|a| wanted.addresses.contains(a));
-            let points = cname_ok || (at.cname.is_empty() && address_ok);
-            let pointing = if at.zone_top {
-                let kind = |a: &IpAddr| if a.is_ipv4() { "A" } else { "AAAA" };
-                json!({
-                    "type": wanted.addresses.first().map(kind).unwrap_or("A"),
-                    "name": format!("{host}."),
-                    "value": wanted.addresses.iter().map(IpAddr::to_string).collect::<Vec<_>>().join(" "),
-                })
+            let points = cname_ok || address_ok;
+            let zone_top = if failed { None } else { at.zone_top };
+            let kind = |a: &IpAddr| if a.is_ipv4() { "A" } else { "AAAA" };
+            let cname_row = json!({
+                "type": "CNAME", "name": format!("{host}."), "value": format!("{resolver}."),
+                "when": "not the top of its zone",
+            });
+            let address_rows = wanted.addresses.iter().map(|a| json!({
+                "type": kind(a), "name": format!("{host}."), "value": a.to_string(),
+                "when": "the top of its zone",
+            }));
+            // The resolver's addresses are not known when nobody was asked: the row says so.
+            let address_rows: Vec<Value> = if wanted.addresses.is_empty() {
+                vec![json!({
+                    "type": "A", "name": format!("{host}."), "value": null,
+                    "when": "the top of its zone",
+                })]
             } else {
-                json!({"type": "CNAME", "name": format!("{host}."), "value": format!("{resolver}.")})
+                address_rows.collect()
+            };
+            let records: Vec<Value> = match zone_top {
+                Some(false) => vec![cname_row],
+                Some(true) => address_rows,
+                None => std::iter::once(cname_row).chain(address_rows).collect(),
             };
             let ok = points && proved && domain.state == State::Live;
             let checks_failed: Vec<&String> =
                 at.failed.iter().chain(&wanted.failed).chain(&txt.failed).collect();
+            let (found_shown, found_more) = crate::dns::shown(&sayable(&at, &resolver));
+            let (txt_shown, txt_more) = crate::dns::shown(&txt.txt);
+            let proof_says = if too_long {
+                "too_long"
+            } else {
+                word(proved, !txt.txt.is_empty() || !txt.cname.is_empty(),
+                    failed || !txt.failed.is_empty())
+            };
             let rep = json_rep(&json!({
                 "domain": host,
                 "resolver": resolver,
-                "record": pointing,
+                "records": records,
                 "points": {
-                    "zone_top": at.zone_top,
-                    "cname": at.cname,
+                    "zone_top": zone_top,
+                    "cname": crate::dns::shown(&at.cname).0,
                     "says": word(points, !at.cname.is_empty() || !at.addresses.is_empty(),
                         failed || !at.failed.is_empty() || !wanted.failed.is_empty()),
                     "ok": points,
                 },
-                "address": {"found": at.addresses, "wanted": wanted.addresses, "ok": address_ok},
+                "address": {
+                    "found": found_shown,
+                    "more": found_more,
+                    "hidden": found_shown.is_empty() && !at.addresses.is_empty(),
+                    "wanted": wanted.addresses,
+                    "ok": address_ok,
+                },
                 "proof": {
                     "record": {"type": "TXT", "name": format!("{proof_name}."), "value": value},
-                    "found": txt.txt,
-                    "says": word(proved, !txt.txt.is_empty(), failed || !txt.failed.is_empty()),
+                    "found": txt_shown,
+                    "more": txt_more,
+                    "cname": crate::dns::shown(&txt.cname).0,
+                    "says": proof_says,
                     "ok": proved,
                 },
                 "asked": !failed,
@@ -1249,8 +1301,11 @@ fn setup(store: Arc<Store>, resolver: String, dns: Arc<Dns>) -> AsyncFnEndpoint 
             "What is done and what is still missing before a domain's names answer: the TXT \
              record at _ikigai-name.{host} that proves the caller controls the domain (`proof`: \
              its record, what DNS holds there, and `says` ok, missing, wrong or unknown), the \
-             record that points the domain at the resolver (`record`, a CNAME, or an address \
-             record at the top of a zone, and `points`), and whether the operator serves it. \
+             records that point the domain at the resolver (`records`: a CNAME, or one A or AAAA \
+             record for each of the resolver's addresses at the top of a zone, or both, each \
+             saying `when` it applies, when the top is not known; an address row's `value` is \
+             null when the resolver's addresses are not known yet; and `points`, whose \
+             `zone_top` is true, false or null for not known), and whether the operator serves it. \
              When the caller or the domain asked too often, `asked` is false and `retry_after` \
              is the seconds to wait. A domain the caller may not read is not found, and DNS is \
              not asked.",
@@ -1286,6 +1341,14 @@ fn address(dns: Arc<Dns>) -> AsyncFnEndpoint {
                     })?
                     .pop()
                     .unwrap_or_default();
+                let (addresses, more) = crate::dns::shown(&sayable(&found, &dns.resolver));
+                let found = json!({
+                    "addresses": addresses,
+                    "more": more,
+                    "cname": crate::dns::shown(&found.cname).0,
+                    "zone_top": found.zone_top,
+                    "failed": found.failed,
+                });
                 // Asked again each time: the page is watched while the record is being made.
                 Ok(json_rep(&json!(found))?.with_expiry(ikigai_core::Expiry::Always))
             })

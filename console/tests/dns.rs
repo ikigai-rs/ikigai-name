@@ -12,9 +12,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use hickory_resolver::proto::op::{Message, MessageType, ResponseCode};
-use hickory_resolver::proto::rr::rdata::{A, CNAME, SOA, TXT};
+use hickory_resolver::proto::rr::rdata::{A, AAAA, CNAME, SOA, TXT};
 use hickory_resolver::proto::rr::{Name, RData, Record, RecordType};
-use ikigai_name_console::dns::{FRESH, LONGEST, PER_DOMAIN};
+use ikigai_name_console::dns::{DEADLINE, FRESH, LONGEST, PER_DOMAIN};
 use ikigai_name_console::store::{State, Store};
 use serde_json::Value;
 
@@ -30,6 +30,36 @@ struct Zone {
     records: HashMap<(String, RecordType), Vec<RData>>,
     /// Names asked about that get no answer at all.
     silent: Vec<String>,
+    /// Questions answered SERVFAIL.
+    servfail: Vec<(String, RecordType)>,
+    /// Names whose answer comes only after this long.
+    slow: HashMap<String, Duration>,
+}
+
+/// The answer to `name` and `kind` in `zone`, following CNAMEs as a recursive server does:
+/// the records, each under its own name, and whether the first name is known at all.
+fn answer(zone: &Zone, name: &str, kind: RecordType) -> (Vec<Record>, bool) {
+    let mut records = Vec::new();
+    let mut at = name.to_string();
+    for _ in 0..8 {
+        let owner = Name::from_ascii(format!("{at}.")).unwrap();
+        let direct = zone.records.get(&(at.clone(), kind)).cloned().unwrap_or_default();
+        if !direct.is_empty() || kind == RecordType::CNAME {
+            records.extend(direct.into_iter().map(|d| Record::from_rdata(owner.clone(), 1, d)));
+            break;
+        }
+        // A CNAME answers every question about its name, and the answer goes on from its target.
+        let Some(RData::CNAME(to)) = zone
+            .records
+            .get(&(at.clone(), RecordType::CNAME))
+            .and_then(|c| c.first().cloned())
+        else {
+            break;
+        };
+        records.push(Record::from_rdata(owner, 1, RData::CNAME(to.clone())));
+        at = to.0.to_ascii().trim_end_matches('.').to_lowercase();
+    }
+    (records, zone.records.keys().any(|(n, _)| n == name))
 }
 
 struct Dns {
@@ -47,7 +77,11 @@ impl Dns {
         let (z, a) = (zone.clone(), asked.clone());
         z.lock().unwrap().records.insert(
             (RESOLVER.into(), RecordType::A),
-            vec![RData::A(A::new(192, 0, 2, 7))],
+            vec![RData::A(A::new(192, 0, 2, 7)), RData::A(A::new(192, 0, 2, 8))],
+        );
+        z.lock().unwrap().records.insert(
+            (RESOLVER.into(), RecordType::AAAA),
+            vec![RData::AAAA(AAAA::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 7))],
         );
         std::thread::spawn(move || {
             let mut buf = [0u8; 4096];
@@ -67,42 +101,50 @@ impl Dns {
                 if zone.silent.contains(&name) {
                     continue;
                 }
-                let mut answer = Message::new(
+                let mut reply = Message::new(
                     query.metadata.id,
                     MessageType::Response,
                     query.metadata.op_code,
                 );
-                answer.metadata.recursion_desired = query.metadata.recursion_desired;
-                answer.metadata.recursion_available = true;
-                answer.metadata.authoritative = true;
-                answer.add_query(q.clone());
-                let mut found = zone
-                    .records
-                    .get(&(name.clone(), q.query_type()))
-                    .cloned()
-                    .unwrap_or_default();
-                // A CNAME answers every question about its name.
-                if found.is_empty() && q.query_type() != RecordType::CNAME {
-                    found = zone
-                        .records
-                        .get(&(name.clone(), RecordType::CNAME))
-                        .cloned()
-                        .unwrap_or_default();
+                reply.metadata.recursion_desired = query.metadata.recursion_desired;
+                reply.metadata.recursion_available = true;
+                reply.metadata.authoritative = true;
+                reply.add_query(q.clone());
+                if zone.servfail.contains(&(name.clone(), q.query_type())) {
+                    reply.metadata.response_code = ResponseCode::ServFail;
+                } else {
+                    let (records, known) = answer(&zone, &name, q.query_type());
+                    if !known {
+                        reply.metadata.response_code = ResponseCode::NXDomain;
+                    }
+                    for r in records {
+                        reply.add_answer(r);
+                    }
                 }
-                let known = zone.records.keys().any(|(n, _)| *n == name);
-                if !known {
-                    answer.metadata.response_code = ResponseCode::NXDomain;
-                }
-                let owner = Name::from_ascii(format!("{name}.")).unwrap();
-                for data in found {
-                    answer.add_answer(Record::from_rdata(owner.clone(), 1, data));
-                }
-                if let Ok(bytes) = answer.to_vec() {
-                    let _ = socket.send_to(&bytes, from);
+                let wait = zone.slow.get(&name).copied();
+                drop(zone);
+                let Ok(bytes) = reply.to_vec() else { continue };
+                let socket = socket.try_clone().unwrap();
+                match wait {
+                    Some(wait) => {
+                        std::thread::spawn(move || {
+                            std::thread::sleep(wait);
+                            let _ = socket.send_to(&bytes, from);
+                        });
+                    }
+                    None => {
+                        let _ = socket.send_to(&bytes, from);
+                    }
                 }
             }
         });
         Dns { at, zone, asked }
+    }
+
+    /// Wait until the console's last answers are stale, then change the zone.
+    fn with(&self, change: impl FnOnce(&mut Zone)) {
+        std::thread::sleep(FRESH + Duration::from_millis(100));
+        change(&mut self.zone.lock().unwrap());
     }
 
     /// Change a record, and wait until the console's last answers are stale.
@@ -272,8 +314,14 @@ fn a_proof_is_made_for_each_domain_and_person_and_kept_across_a_restart() {
         "{mine}: 128 bits"
     );
     assert_ne!(mine, top, "each domain has its own");
-    // In the console's own folder, and nowhere the resolver reads.
-    assert!(dir.0.join("console/proof-key").is_file());
+    // In the console's own folder, and nowhere the resolver reads; its owner's alone.
+    let key = dir.0.join("console/proof-key");
+    assert!(key.is_file());
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&key).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "{mode:o}");
+    }
     let again = console(&dir, &dns, "ann");
     assert_eq!(
         value(&setup(&again, HOST)),
@@ -325,19 +373,199 @@ fn the_top_of_a_zone_takes_an_address_record_and_says_a_cname_cannot_be_there() 
     let set = setup(&c, TOP);
     assert_eq!(set["points"]["zone_top"], true, "{set}");
     assert_eq!(set["points"]["says"], "wrong");
-    assert_eq!(set["record"]["type"], "A");
-    assert_eq!(set["record"]["value"], "192.0.2.7");
+    // One row for each of the resolver's addresses, A or AAAA by its kind.
+    let rows: Vec<(String, String)> = set["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| (r["type"].as_str().unwrap().into(), r["value"].as_str().unwrap().into()))
+        .collect();
+    let want = |t: &str, v: &str| (t.to_string(), v.to_string());
+    assert_eq!(
+        rows,
+        vec![want("A", "192.0.2.7"), want("A", "192.0.2.8"), want("AAAA", "2001:db8::7")],
+        "{set}"
+    );
     let shown = page(&c, TOP);
     assert!(
         shown.contains("where DNS allows no CNAME record"),
         "{shown}"
     );
     assert!(shown.contains("198.51.100.1"), "what was found is said");
+    for v in ["192.0.2.7", "192.0.2.8", "2001:db8::7"] {
+        assert!(shown.contains(&format!("<td><p>{v}</p></td>")), "a row for {v}: {shown}");
+    }
     dns.set(TOP, RecordType::A, vec![RData::A(A::new(192, 0, 2, 7))]);
     let set = setup(&c, TOP);
     assert_eq!(set["points"]["ok"], true, "{set}");
 }
 
+#[test]
+fn a_failed_soa_question_leaves_the_top_not_known_and_shows_both_choices() {
+    let dns = Dns::start();
+    let dir = folder("soa", false);
+    let c = console(&dir, &dns, "ann");
+    dns.with(|z| z.servfail.push((HOST.into(), RecordType::SOA)));
+    let set = setup(&c, HOST);
+    assert!(set["points"]["zone_top"].is_null(), "{set}");
+    let types: Vec<&str> = set["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["type"].as_str().unwrap())
+        .collect();
+    assert_eq!(types, ["CNAME", "A", "A", "AAAA"], "{set}");
+    let shown = page(&c, HOST);
+    assert!(shown.contains("It is not known whether"), "{shown}");
+    assert!(shown.contains("add the CNAME record alone"), "{shown}");
+    // A name below the top, answered: not the top, and the CNAME alone.
+    dns.with(|z| z.servfail.clear());
+    let set = setup(&c, HOST);
+    assert_eq!(set["points"]["zone_top"], false, "{set}");
+    assert_eq!(set["records"].as_array().unwrap().len(), 1, "{set}");
+}
+
+#[test]
+fn a_cname_to_an_inside_name_never_shows_its_address() {
+    let dns = Dns::start();
+    let dir = folder("inside", false);
+    let c = console(&dir, &dns, "ann");
+    dns.set("metadata.inside.example", RecordType::A, vec![RData::A(A::new(10, 9, 8, 7))]);
+    dns.set(HOST, RecordType::CNAME, vec![cname("metadata.inside.example")]);
+    let (_, answer) = get(&c, &format!("/domain/name/{HOST}/setup"), "application/json");
+    assert!(!answer.contains("10.9.8.7"), "{answer}");
+    assert!(answer.contains("metadata.inside.example"), "the CNAME is said: {answer}");
+    let set = setup(&c, HOST);
+    assert_eq!(set["points"]["says"], "wrong", "{set}");
+    let shown = page(&c, HOST);
+    assert!(!shown.contains("10.9.8.7"), "{shown}");
+}
+
+#[test]
+fn a_chain_of_two_cnames_that_reaches_the_resolver_is_right() {
+    let dns = Dns::start();
+    let dir = folder("chain", false);
+    let c = console(&dir, &dns, "ann");
+    dns.set("mid.example", RecordType::CNAME, vec![cname(RESOLVER)]);
+    dns.set(HOST, RecordType::CNAME, vec![cname("mid.example")]);
+    let set = setup(&c, HOST);
+    assert_eq!(set["points"]["ok"], true, "{set}");
+    assert_eq!(set["points"]["says"], "ok", "{set}");
+}
+
+#[test]
+fn a_slow_chain_of_cnames_is_cut_at_the_deadline() {
+    let dns = Dns::start();
+    let dir = folder("slow", false);
+    let c = console(&dir, &dns, "ann");
+    dns.set("b.slow.example", RecordType::CNAME, vec![cname(RESOLVER)]);
+    dns.set("a.slow.example", RecordType::CNAME, vec![cname("b.slow.example")]);
+    dns.set(HOST, RecordType::CNAME, vec![cname("a.slow.example")]);
+    dns.with(|z| {
+        z.slow.insert(HOST.into(), Duration::from_secs(20));
+    });
+    let began = Instant::now();
+    let set = setup(&c, HOST);
+    assert!(
+        began.elapsed() < DEADLINE + Duration::from_secs(3),
+        "{:?}",
+        began.elapsed()
+    );
+    assert_eq!(set["points"]["says"], "unknown", "{set}");
+}
+
+#[test]
+fn the_proof_is_compared_exactly_after_forty_other_records() {
+    let dns = Dns::start();
+    let dir = folder("many", false);
+    let c = console(&dir, &dns, "ann");
+    let proof = value(&setup(&c, HOST));
+    let name = format!("_ikigai-name.{HOST}");
+    let others: Vec<String> = (0..40).map(|i| format!("other-{i}")).collect();
+    let mut records: Vec<RData> = others.iter().map(|o| txt(&[o])).collect();
+    // Containing the value is not holding it.
+    records.push(txt(&[&format!("{proof}x")]));
+    records.push(txt(&[&format!("x{proof}")]));
+    dns.set(&name, RecordType::TXT, records.clone());
+    let set = setup(&c, HOST);
+    assert_eq!(set["proof"]["says"], "wrong", "{set}");
+    assert_eq!(set["proof"]["more"], 42 - 16, "{set}");
+    assert!(page(&c, HOST).contains("and 26 more not shown"));
+    records.push(txt(&[&proof]));
+    dns.set(&name, RecordType::TXT, records);
+    let set = setup(&c, HOST);
+    assert_eq!(set["proof"]["says"], "ok", "{set}");
+}
+
+#[test]
+fn a_txt_record_reached_through_a_cname_is_not_accepted() {
+    let dns = Dns::start();
+    let dir = folder("txtcname", false);
+    let c = console(&dir, &dns, "ann");
+    let proof = value(&setup(&c, HOST));
+    dns.set("proofs.elsewhere.example", RecordType::TXT, vec![txt(&[&proof])]);
+    dns.set(
+        &format!("_ikigai-name.{HOST}"),
+        RecordType::CNAME,
+        vec![cname("proofs.elsewhere.example")],
+    );
+    let set = setup(&c, HOST);
+    assert_eq!(set["proof"]["ok"], false, "{set}");
+    assert_eq!(set["proof"]["says"], "wrong", "{set}");
+    assert_eq!(set["proof"]["cname"][0], "proofs.elsewhere.example", "{set}");
+    assert!(page(&c, HOST).contains("a TXT record reached through a CNAME is not accepted"));
+}
+
+#[test]
+fn a_failed_question_is_not_known_never_missing() {
+    let dns = Dns::start();
+    let dir = folder("servfail", false);
+    let c = console(&dir, &dns, "ann");
+    dns.with(|z| {
+        z.servfail.push((format!("_ikigai-name.{HOST}"), RecordType::TXT));
+        z.servfail.push((HOST.into(), RecordType::CNAME));
+        z.servfail.push((HOST.into(), RecordType::A));
+        z.servfail.push((HOST.into(), RecordType::AAAA));
+    });
+    let set = setup(&c, HOST);
+    assert_eq!(set["proof"]["says"], "unknown", "{set}");
+    assert_eq!(set["points"]["says"], "unknown", "{set}");
+    let shown = page(&c, HOST);
+    assert!(!shown.contains("Missing."), "{shown}");
+    assert!(shown.contains("Not known: DNS did not answer in time, or refused."), "{shown}");
+}
+
+#[test]
+fn a_name_too_long_for_its_proof_is_said_so_and_never_asked() {
+    let dns = Dns::start();
+    let dir = folder("long", false);
+    let long = format!("{}.{}.{}.{}.org", "a".repeat(60), "b".repeat(60), "c".repeat(60), "d".repeat(60));
+    Store::open(&dir.0).unwrap().put_domain(&long, None, AT, "test").unwrap();
+    let c = console(&dir, &dns, "ann");
+    let set = setup(&c, &long);
+    assert_eq!(set["proof"]["says"], "too_long", "{set}");
+    let shown = page(&c, &long);
+    assert!(shown.contains("longer than the 253 characters DNS allows"), "{shown}");
+    assert!(!shown.contains("Check again in a minute"), "{shown}");
+}
+
+#[test]
+fn a_proof_key_others_may_read_stops_the_console_with_one_sentence() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = folder("key", false);
+    let key = dir.0.join("console/proof-key");
+    std::fs::create_dir_all(key.parent().unwrap()).unwrap();
+    std::fs::write(&key, [7u8; 32]).unwrap();
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_ikigai-name-console"))
+        .arg(&dir.0)
+        .args(["--listen", "127.0.0.1:0", "--dns", "127.0.0.1:9"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("proof-key") && said.contains("chmod 600"), "{said}");
+}
 #[test]
 fn a_wrong_record_says_what_was_found_escaped_and_bounded() {
     let dns = Dns::start();
@@ -372,7 +600,7 @@ fn a_wrong_record_says_what_was_found_escaped_and_bounded() {
         "{shown}"
     );
     assert!(
-        shown.contains("is a CNAME for elsewhere.example"),
+        shown.contains("is a CNAME for \u{201C}elsewhere.example\u{201D}"),
         "{shown}"
     );
     assert!(shown.len() < 64 * 1024, "the long answer was cut");
@@ -402,7 +630,8 @@ fn an_answer_that_never_comes_is_said_in_time() {
         set["failed"][0].as_str().unwrap().contains("no answer"),
         "{set}"
     );
-    assert!(page(&c, HOST).contains("Not known yet"));
+    assert!(set["points"]["zone_top"].is_null(), "silent: not known {set}");
+    assert!(page(&c, HOST).contains("Not known:"));
 }
 
 #[test]
@@ -430,6 +659,9 @@ fn too_many_checks_are_refused_with_when_to_ask_again() {
     );
     // The record is still there to copy.
     assert!(set["proof"]["record"]["value"].is_string());
+    // Nobody was asked: whether HOST is a zone's top is not known, and both choices are shown.
+    assert!(set["points"]["zone_top"].is_null(), "{set}");
+    assert_eq!(set["records"].as_array().unwrap().len(), 2, "{set}");
     assert!(page(&c, HOST).contains("Check again in"));
 }
 
