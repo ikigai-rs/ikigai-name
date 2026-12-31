@@ -102,8 +102,9 @@ DNS holds it, and what it holds when it is missing or wrong:
 | CNAME | `{host}.` | the resolver's host (`--resolver`), below the top of a zone |
 | A or AAAA | `{host}.` | at the top of a zone, one record for each of the resolver's addresses |
 
-If your DNS service adds the domain to each name by itself, the name to type is only the part
-before it: `_ikigai-name` for the TXT record.
+Many DNS services add the domain they manage to each name by themselves. Leave that part out
+there: for `id.example.org` in a service that manages `example.org`, type `_ikigai-name.id` for the
+TXT record and `id` for the CNAME.
 
 The TXT value is a keyed hash (HMAC-SHA-256, cut to 128 bits) of the domain and the person the
 door names: the operator at this machine (`--as`), or a client over QUIC by its name. The key is
@@ -127,8 +128,10 @@ when. A CNAME is right when it names the resolver, and so is any chain of CNAMEs
 are all the resolver's.
 
 When a domain is a CNAME for any name but the resolver, setup and the address resource give the
-CNAME and leave its addresses out: that name may be one inside this machine's network. The
-addresses are still compared, to say whether the domain points here.
+CNAME and leave its addresses out: that name may be one inside this machine's network. A CNAME
+seen in the answer to any of the questions counts, since a domain's own name server may answer one
+question differently from another. The addresses are still compared, to say whether the domain
+points here.
 
 DNS is asked through the machine's own name servers, or the ones `--dns ADDR` names (repeat it
 for more; `IP` or `IP:PORT`). A caller never names one. The hosts file is never read: it is not

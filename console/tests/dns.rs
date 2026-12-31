@@ -32,6 +32,8 @@ struct Zone {
     silent: Vec<String>,
     /// Questions answered SERVFAIL.
     servfail: Vec<(String, RecordType)>,
+    /// What a CNAME question about a name is answered, whatever the zone says to the others.
+    cname_said: HashMap<String, Vec<RData>>,
     /// Names whose answer comes only after this long.
     slow: HashMap<String, Duration>,
 }
@@ -41,6 +43,13 @@ struct Zone {
 fn answer(zone: &Zone, name: &str, kind: RecordType) -> (Vec<Record>, bool) {
     let mut records = Vec::new();
     let mut at = name.to_string();
+    if let (RecordType::CNAME, Some(said)) = (kind, zone.cname_said.get(name)) {
+        let owner = Name::from_ascii(format!("{name}.")).unwrap();
+        for d in said {
+            records.push(Record::from_rdata(owner.clone(), 1, d.clone()));
+        }
+        return (records, true);
+    }
     for _ in 0..8 {
         let owner = Name::from_ascii(format!("{at}.")).unwrap();
         let direct = zone
@@ -441,11 +450,13 @@ fn a_failed_soa_question_leaves_the_top_not_known_and_shows_both_choices() {
     let shown = page(&c, HOST);
     assert!(shown.contains("It is not known whether"), "{shown}");
     assert!(shown.contains("add the CNAME record alone"), "{shown}");
+    assert!(shown.contains("Add it when"), "{shown}");
     // A name below the top, answered: not the top, and the CNAME alone.
     dns.with(|z| z.servfail.clear());
     let set = setup(&c, HOST);
     assert_eq!(set["points"]["zone_top"], false, "{set}");
     assert_eq!(set["records"].as_array().unwrap().len(), 1, "{set}");
+    assert!(!page(&c, HOST).contains("Add it when"));
 }
 
 #[test]
@@ -477,6 +488,106 @@ fn a_cname_to_an_inside_name_never_shows_its_address() {
     assert_eq!(set["points"]["says"], "wrong", "{set}");
     let shown = page(&c, HOST);
     assert!(!shown.contains("10.9.8.7"), "{shown}");
+}
+
+/// The owner of a domain runs its name server, which may answer the question about a CNAME one
+/// way and the question about an address another.
+#[test]
+fn an_inside_address_is_not_shown_when_the_cname_question_hides_the_cname() {
+    let dns = Dns::start();
+    let dir = folder("hides", false);
+    let c = console(&dir, &dns, "ann");
+    let inside = "metadata.inside.example";
+    dns.set(inside, RecordType::A, vec![RData::A(A::new(10, 9, 8, 7))]);
+    dns.set(HOST, RecordType::CNAME, vec![cname(inside)]);
+    let never_said = |case: &str| {
+        let set = setup(&c, HOST);
+        assert!(!set.to_string().contains("10.9.8.7"), "{case}: {set}");
+        assert_eq!(set["points"]["ok"], false, "{case}: {set}");
+        assert_eq!(set["points"]["cname"][0], inside, "{case}: {set}");
+        let shown = page(&c, HOST);
+        assert!(!shown.contains("10.9.8.7"), "{case}: {shown}");
+    };
+    dns.with(|z| z.servfail.push((HOST.into(), RecordType::CNAME)));
+    never_said("the CNAME question fails");
+    dns.with(|z| {
+        z.servfail.clear();
+        z.cname_said.insert(HOST.into(), Vec::new());
+    });
+    never_said("the CNAME question says there is none");
+    dns.with(|z| {
+        z.cname_said.insert(HOST.into(), vec![cname(RESOLVER)]);
+    });
+    let set = setup(&c, HOST);
+    assert!(!set.to_string().contains("10.9.8.7"), "{set}");
+    assert_eq!(set["points"]["ok"], false, "{set}");
+}
+
+#[test]
+fn one_address_of_the_resolver_among_others_is_not_enough() {
+    let dns = Dns::start();
+    let dir = folder("some", false);
+    let c = console(&dir, &dns, "ann");
+    dns.set(TOP, RecordType::SOA, vec![soa(TOP)]);
+    dns.set(
+        TOP,
+        RecordType::A,
+        vec![
+            RData::A(A::new(192, 0, 2, 7)),
+            RData::A(A::new(198, 51, 100, 9)),
+        ],
+    );
+    let set = setup(&c, TOP);
+    assert_eq!(set["points"]["says"], "wrong", "{set}");
+    assert_eq!(set["points"]["ok"], false, "{set}");
+}
+
+#[test]
+fn a_cname_for_the_top_of_another_zone_is_not_a_top_itself() {
+    let dns = Dns::start();
+    let dir = folder("othertop", false);
+    let c = console(&dir, &dns, "ann");
+    dns.set("old.example", RecordType::SOA, vec![soa("old.example")]);
+    dns.set(HOST, RecordType::CNAME, vec![cname("old.example")]);
+    let set = setup(&c, HOST);
+    assert_eq!(set["points"]["zone_top"], false, "{set}");
+}
+
+#[test]
+fn whether_a_name_behind_a_cname_exists_is_not_said() {
+    let dns = Dns::start();
+    let dir = folder("exists", false);
+    let c = console(&dir, &dns, "ann");
+    dns.set(
+        "here.inside.example",
+        RecordType::A,
+        vec![RData::A(A::new(10, 9, 8, 7))],
+    );
+    let mut said = Vec::new();
+    for to in ["here.inside.example", "gone.inside.example"] {
+        dns.set(HOST, RecordType::CNAME, vec![cname(to)]);
+        let set = setup(&c, HOST);
+        said.push(set.to_string().replace(to, "NAME"));
+    }
+    assert_eq!(said[0], said[1]);
+}
+
+#[test]
+fn the_page_says_what_to_type_where_a_dns_service_adds_the_domain() {
+    let dns = Dns::start();
+    let dir = folder("short", false);
+    let c = console(&dir, &dns, "ann");
+    dns.set(TOP, RecordType::SOA, vec![soa(TOP)]);
+    let shown = page(&c, HOST);
+    assert!(
+        shown.contains("if yours manages example.org, type _ikigai-name.id for the TXT record"),
+        "{shown}"
+    );
+    let shown = page(&c, TOP);
+    assert!(
+        shown.contains("type _ikigai-name for the TXT record"),
+        "{shown}"
+    );
 }
 
 #[test]

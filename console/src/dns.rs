@@ -39,6 +39,8 @@ pub const LONGEST: usize = 300;
 pub const PER_PERSON: usize = 30;
 /// Setup checks of one domain, by anyone, in a minute.
 pub const PER_DOMAIN: usize = 20;
+/// How a [`Records::failed`] starts when there is no name server to ask.
+pub const UNABLE: &str = "DNS cannot be asked";
 const WINDOW: Duration = Duration::from_secs(60);
 /// How long an answer is used again before DNS is asked again. A page is drawn from the same
 /// resource more than once, and one look at it is one check.
@@ -135,7 +137,7 @@ pub fn unable(why: String) -> Lookup {
         let why = why.clone();
         Box::pin(async move {
             Records {
-                failed: vec![format!("DNS cannot be asked: {why}")],
+                failed: vec![format!("{UNABLE}: {why}")],
                 ..Records::default()
             }
         })
@@ -197,14 +199,16 @@ async fn ask_all(resolver: &TokioResolver, name: &str, ask: Ask) -> Records {
             match &record.data {
                 RData::A(a) if kind == RecordType::A => found.addresses.push(IpAddr::V4(a.0)),
                 RData::AAAA(a) if kind == RecordType::AAAA => found.addresses.push(IpAddr::V6(a.0)),
-                RData::CNAME(c) if kind == RecordType::CNAME && at_name => found
-                    .cname
-                    .push(bounded(c.0.to_ascii().trim_end_matches('.'))),
+                // Whichever question it answers: a name server may leave a CNAME out of the
+                // answer to the CNAME question and still follow it for an address. Where a TXT
+                // record was asked for, the TXT found is another name's.
+                RData::CNAME(c) if at_name => {
+                    let to = bounded(c.0.to_ascii().trim_end_matches('.'));
+                    if !found.cname.iter().any(|c| c.eq_ignore_ascii_case(&to)) {
+                        found.cname.push(to);
+                    }
+                }
                 RData::SOA(_) if kind == RecordType::SOA && at_name => found.zone_top = Some(true),
-                // A CNAME where a TXT record was asked for: the TXT found is another name's.
-                RData::CNAME(c) if kind == RecordType::TXT && at_name => found
-                    .cname
-                    .push(bounded(c.0.to_ascii().trim_end_matches('.'))),
                 RData::TXT(t) if kind == RecordType::TXT && at_name => {
                     let joined: Vec<u8> =
                         t.txt_data.iter().flat_map(|s| s.iter().copied()).collect();
@@ -453,6 +457,9 @@ mod tests {
     fn hidden_characters_are_shown_as_marks() {
         let said = bounded("a\u{202E}b\u{200B}c\u{FEFF}d\u{2066}e");
         assert_eq!(said, "a?b?c?d?e");
+        assert_eq!(bounded("a\u{1b}[31mb\nc\0d"), "a?[31mb?c?d");
+        let (shown, more) = shown(&[0; MOST_RECORDS + 3]);
+        assert_eq!((shown.len(), more), (MOST_RECORDS, 3));
     }
 
     #[cfg(unix)]

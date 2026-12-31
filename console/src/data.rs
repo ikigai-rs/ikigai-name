@@ -1121,20 +1121,23 @@ pub(crate) struct Dns {
     resolver: String,
 }
 
-/// Whether a CNAME at a name is the resolver's.
+/// Whether a name is a CNAME for the resolver, and for nothing else.
 fn is_resolver(cname: &[String], resolver: &str) -> bool {
-    cname
-        .first()
-        .is_some_and(|c| c.eq_ignore_ascii_case(resolver))
+    !cname.is_empty() && cname.iter().all(|c| c.eq_ignore_ascii_case(resolver))
+}
+
+/// Whether a name is a CNAME for anything but the resolver.
+fn leads_away(cname: &[String], resolver: &str) -> bool {
+    !cname.is_empty() && !is_resolver(cname, resolver)
 }
 
 /// What may be said of the addresses a host answers: none when it is a CNAME for anything but
 /// the resolver, for that name may be one inside the machine's own network.
 fn sayable(found: &Records, resolver: &str) -> Vec<IpAddr> {
-    if found.cname.is_empty() || is_resolver(&found.cname, resolver) {
-        found.addresses.clone()
-    } else {
+    if leads_away(&found.cname, resolver) {
         Vec::new()
+    } else {
+        found.addresses.clone()
     }
 }
 
@@ -1293,7 +1296,8 @@ fn setup(store: Arc<Store>, resolver: String, dns: Arc<Dns>) -> AsyncFnEndpoint 
                     "address": {
                         "found": found_shown,
                         "more": found_more,
-                        "hidden": found_shown.is_empty() && !at.addresses.is_empty(),
+                        // Said of the CNAME alone, so it does not tell whether that name exists.
+                        "hidden": leads_away(&at.cname, &resolver),
                         "wanted": wanted.addresses,
                         "ok": address_ok,
                     },
@@ -1321,12 +1325,16 @@ fn setup(store: Arc<Store>, resolver: String, dns: Arc<Dns>) -> AsyncFnEndpoint 
             "A domain's setup",
             "What is done and what is still missing before a domain's names answer: the TXT \
              record at _ikigai-name.{host} that proves the caller controls the domain (`proof`: \
-             its record, what DNS holds there, and `says` ok, missing, wrong or unknown), the \
+             its record, what DNS holds there, a `cname` found there, how many `more` records \
+             there were than are shown, and `says` ok, missing, wrong, unknown, or too_long for \
+             a domain whose record would have a name DNS does not allow), the \
              records that point the domain at the resolver (`records`: a CNAME, or one A or AAAA \
              record for each of the resolver's addresses at the top of a zone, or both, each \
              saying `when` it applies, when the top is not known; an address row's `value` is \
              null when the resolver's addresses are not known yet; and `points`, whose \
-             `zone_top` is true, false or null for not known), and whether the operator serves it. \
+             `zone_top` is true, false or null for not known; `address` says what was found, and \
+             `hidden` when the domain is a CNAME for another name, whose addresses are not \
+             given), and whether the operator serves it. \
              When the caller or the domain asked too often, `asked` is false and `retry_after` \
              is the seconds to wait. A domain the caller may not read is not found, and DNS is \
              not asked.",

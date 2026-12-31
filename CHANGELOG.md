@@ -9,7 +9,7 @@
   after a restart. Setup now reads the domain's CNAME, its addresses, whether it is the top of a
   zone (where a CNAME cannot be, so an address record is accepted) and the TXT records at the
   proof's name, and says which record is missing or wrong and what DNS holds. `setup` answers
-  `proof` and `points`, each with `says` (`ok`, `missing`, `wrong` or `unknown`), and `ok` needs
+  `proof` and `points`, each with `says` (`ok`, `missing`, `wrong` or `unknown`; `proof` also `too_long`), and `ok` needs
   the proof too. DNS is asked through `hickory-resolver` 0.26 with no TLS or DNSSEC features: the
   machine's own name servers, or the ones `--dns ADDR` names; never one a caller names. Each
   question has a 3-second deadline; a person may have DNS asked 30 times a minute and a domain 20,
@@ -25,10 +25,10 @@
   resolver's addresses is right. The hosts file is never read. `proof-key` is written whole with
   mode 0600 and checked at the start: wrong length or readable by others stops the console with
   one sentence. With no DNS settings and no `--dns`, the console starts and setup says it cannot
-  ask. A domain whose proof name passes 253 characters is told it is too long. A caller who may not read a domain gets the 404 of a domain nobody added, and DNS is not
-  asked. Nothing is kept about who asked: counts live in memory for a minute.
-  **Changed:** `setup`'s `record` is now `records`, a list; a domain whose CNAME or addresses were right is no longer `ok` until its TXT
-  record is there; `ikigai_name_console::data::Lookup` takes a name and what to ask and answers
+  ask. A domain whose proof name passes 253 characters is told it is too long. A caller who may not read a domain gets the
+  404 of a domain nobody added, and DNS is not asked. Nothing is kept about who asked: counts live in memory for a minute.
+  **Changed:** `setup`'s `record` is now `records`, a list; a domain whose CNAME or
+  addresses were right is no longer `ok` until its TXT record is there; `ikigai_name_console::data::Lookup` takes a name and what to ask and answers
   `dns::Records`; `system_lookup` takes the name servers and can fail.
 
 - **Rust 1.89 is the minimum** (was 1.88), for `ikigai-name` and the console both: the

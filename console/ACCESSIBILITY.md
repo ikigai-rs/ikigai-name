@@ -21,9 +21,9 @@ report a barrier. It is not a conformance claim.
   through a CNAME says the CNAME was found); not known, in one sentence (DNS did not answer in
   time, or refused); too long (the name passes DNS's 253 characters); or not checked because DNS
   was asked too often (with the seconds to wait). The records to add are a table of type, name,
-  value and when to add each, plain text to select and copy; when it is not known whether the
-  domain is a zone's top, both choices are rows and a sentence says which applies when. One
-  sentence says that a DNS service which adds the domain by itself wants only `_ikigai-name`.
+  and value, plain text to select and copy; when it is not known whether the domain is a zone's
+  top, both choices are rows, a fourth column says when to add each, and a sentence says which
+  applies when. One sentence says what to type where a DNS service adds the domain by itself.
   Nothing on it is said by color alone.
 - **Refusals**: a form refused at its trial comes back filled in, with the reason at the field and
   above the form.

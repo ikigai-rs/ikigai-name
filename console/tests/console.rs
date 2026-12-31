@@ -3138,4 +3138,13 @@ async fn with_no_dns_settings_setup_says_it_cannot_ask_and_why() {
             .contains("DNS cannot be asked: no /etc/resolv.conf"),
         "{set}"
     );
+    // The page says why too, and who can mend it: waiting a minute does not.
+    let view = format!("urn:iki:ui:screen:name:name-console~setup~{HOST}");
+    let page = ask(&kernel, &owner(HOST), Verb::Source, &view, &[])
+        .await
+        .unwrap()
+        .to_string();
+    assert!(page.contains("no /etc/resolv.conf"), "{page}");
+    assert!(page.contains("--dns"), "{page}");
+    assert!(!page.contains("Check again in a minute"), "{page}");
 }
