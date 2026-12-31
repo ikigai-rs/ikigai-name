@@ -3326,3 +3326,59 @@ async fn a_second_server_answers_every_name_and_keeps_every_version() {
         }
     }
 }
+
+#[tokio::test]
+async fn an_unreadable_table_or_document_refuses_the_whole_export_by_name() {
+    let dir = dir();
+    let (_, kernel, table) = with_documents(&dir);
+    let doc = table.parent().unwrap().join("docs/café.ttl");
+    // A previous success must never hide an unreadable file.
+    archive(&kernel).await.unwrap();
+    for (file, kind, iri, prefix) in [
+        (table, "table", "urn:file:id.names.json", "id"),
+        (doc, "document", "urn:file:docs/caf%C3%A9.ttl", "vocab"),
+    ] {
+        let bytes = std::fs::read(&file).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        let Error::Endpoint(reason) = archive(&kernel).await.unwrap_err() else {
+            panic!("expected an export refusal");
+        };
+        assert_eq!(reason, format!(
+            "The {kind} {iri:?} for {prefix:?} could not be read. Check the file in {HOST} and try the export again."
+        ));
+        std::fs::write(&file, bytes).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn only_the_owner_can_export_and_the_archive_omits_counts_and_visitors() {
+    let dir = dir();
+    let (store, kernel, table) = with_documents(&dir);
+    let site = table.parent().unwrap();
+    store
+        .commit(
+            OTHER,
+            &[point("id/other", "https://example.org/private")],
+            AT,
+            "someone",
+        )
+        .unwrap();
+    let request = Request::new(Verb::Source, Iri::parse(&domain(HOST, ":export")).unwrap());
+    assert!(matches!(
+        kernel.issue(request, &owner(OTHER)).await,
+        Err(Error::NotFound(_))
+    ));
+    let original = archive(&kernel).await.unwrap();
+    std::fs::create_dir(site.join("seen")).unwrap();
+    std::fs::write(site.join("seen/id.2026-12.json"), r#"["visitor"]"#).unwrap();
+    std::fs::write(site.join("access.log"), "visitor").unwrap();
+    assert_eq!(archive(&kernel).await.unwrap(), original);
+    let mut registry = store.registry(HOST).unwrap();
+    registry["namespaces"][2]["source"] = json!("urn:file:seen/id.2026-12.json");
+    std::fs::write(site.join("registry.json"), registry.to_string()).unwrap();
+    assert!(archive(&kernel)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("seen/id.2026-12.json"));
+}

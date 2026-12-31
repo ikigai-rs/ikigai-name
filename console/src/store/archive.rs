@@ -9,7 +9,7 @@ use ikigai_core::Error;
 use ikigai_name::registry::{Registry, Strategy};
 use rustix::fs::{openat, Mode, OFlags};
 
-use super::{misspelled, poisoned, table_file, Store, REGISTRY};
+use super::{misspelled, poisoned, table_file, Domain, Past, Store, REGISTRY};
 
 /// Open each component relative to the directory already opened. A link swapped
 /// in during the walk cannot redirect a read outside this domain.
@@ -74,8 +74,9 @@ impl Store {
             };
             let refused = || {
                 Error::Endpoint(format!(
-                "The {kind} {iri:?} for {:?} could not be read. Check the file in {host} and try the export again.", ns.prefix
-            ))
+                    "The {kind} {iri:?} for {:?} could not be read. Check the file in {host} and try the export again.",
+                    ns.prefix
+                ))
             };
             let path = table_file(iri)
                 .filter(|p| !p.starts_with("seen"))
@@ -95,16 +96,30 @@ impl Store {
                 ikigai_name::table::check(ns, bytes, limit).map_err(|_| refused())?;
             }
         }
-        let record =
-            serde_json::to_vec_pretty(&self.domain(host)?).map_err(|e| super::io(&state, e))?;
-        files.insert(state.join("domain.json"), record);
+        // A domain set up by hand may have neither file yet. Use the same
+        // no-follow reads here so a link cannot import another owner's history.
+        let optional = |path: &Path| match read(&self.root, path, usize::MAX) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(super::io(path, e)),
+        };
+        let record = state.join("domain.json");
+        let domain = match optional(&record)? {
+            Some(bytes) => serde_json::from_slice(&bytes).map_err(|e| super::io(&record, e))?,
+            None => Domain::manual(host),
+        };
+        let bytes = serde_json::to_vec_pretty(&domain).map_err(|e| super::io(&record, e))?;
+        files.insert(record, bytes);
         // Only complete requests, just as on the history page.
+        let log = state.join("change.jsonl");
+        let past =
+            Past::read(&optional(&log)?.unwrap_or_default()).map_err(|e| super::io(&log, e))?;
         let mut history = Vec::new();
-        for change in &self.past(host)?.changes {
-            serde_json::to_writer(&mut history, change).map_err(|e| super::io(&state, e))?;
+        for change in past.changes {
+            serde_json::to_writer(&mut history, &change).map_err(|e| super::io(&log, e))?;
             history.push(b'\n');
         }
-        files.insert(state.join("change.jsonl"), history);
+        files.insert(log, history);
         drop(guard);
         pack(files).map_err(|e| super::io(&site, e))
     }

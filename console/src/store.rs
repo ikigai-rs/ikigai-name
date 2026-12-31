@@ -255,6 +255,18 @@ pub struct Domain {
     pub by: String,
 }
 
+impl Domain {
+    /// A domain set up by hand has a registry and no console record.
+    fn manual(host: &str) -> Self {
+        Self {
+            name: host.to_string(),
+            state: State::Live,
+            since: String::new(),
+            by: String::new(),
+        }
+    }
+}
+
 /// Where a domain is in its life.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -2040,12 +2052,7 @@ impl Store {
         let path = self.state_path(host, "domain.json");
         match fs::read(&path) {
             Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| io(&path, e)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Domain {
-                name: host.to_string(),
-                state: State::Live,
-                since: String::new(),
-                by: String::new(),
-            }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Domain::manual(host)),
             Err(e) => Err(io(&path, e)),
         }
     }
