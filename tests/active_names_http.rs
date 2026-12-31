@@ -2,6 +2,9 @@
 //! flush task as files in `seen/`, a store that cannot be written costs a client nothing,
 //! and the counts themselves stay off the public surface.
 
+#[path = "support/bounded.rs"]
+mod bounded;
+
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -332,14 +335,12 @@ fn the_flush_interval_needs_counting_and_a_real_number() {
         vec!["--count-names", "--flush-every", "0"],
         vec!["--count-names", "--flush-every", "soon"],
     ] {
-        let output = Command::new(env!("CARGO_BIN_EXE_ikigai-name-server"))
-            .arg("--root")
-            .arg(&root)
-            .args(&args)
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .output()
-            .expect("run ikigai-name-server");
+        let output = bounded::output(
+            Command::new(env!("CARGO_BIN_EXE_ikigai-name-server"))
+                .arg("--root")
+                .arg(&root)
+                .args(&args),
+        );
         assert_eq!(output.status.code(), Some(2), "{args:?}");
         let said = String::from_utf8_lossy(&output.stderr);
         assert!(said.contains("--flush-every"), "{args:?}: {said}");

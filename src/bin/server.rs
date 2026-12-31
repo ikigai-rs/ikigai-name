@@ -1306,8 +1306,10 @@ async fn run(options: Options) -> std::io::Result<()> {
                 eprintln!("ikigai-name-server: {why}");
                 std::process::exit(2)
             });
+            // The address bound, not the one asked for: `:0` names a port the system picks.
+            let bound = listener.local_addr().unwrap_or(addr);
             tokio::spawn(domains::serve_permission(listener, served.clone()));
-            domain_note.push_str(&format!(", certificate permission on {addr}/certificate"));
+            domain_note.push_str(&format!(", certificate permission on {bound}/certificate"));
         }
     }
 
@@ -1417,12 +1419,15 @@ async fn run(options: Options) -> std::io::Result<()> {
     #[cfg(not(feature = "git"))]
     let target_checks = String::new();
 
+    // Bind before saying so, and say the address bound: this line means the server is
+    // ready, and with `--listen 127.0.0.1:0` it names the port the system picked.
+    let listener = tokio::net::TcpListener::bind(options.listen).await?;
     eprintln!(
         "ikigai-name-server: {} → {} ({access}, jailed to {}, file cache {}{counting}{repositories}{target_checks}{as_of}{domain_note})",
-        options.listen,
+        listener.local_addr()?,
         REGISTRY_IRI,
         jailed,
         if options.cache_files { "on" } else { "off" }
     );
-    ikigai_web::serve_with(kernel, cap_fn, options.listen, config).await
+    ikigai_web::serve_with_listener(kernel, cap_fn, listener, config).await
 }

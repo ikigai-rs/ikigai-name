@@ -1,4 +1,7 @@
 #![cfg(feature = "server")]
+#[path = "support/bounded.rs"]
+mod bounded;
+
 use std::process::Command;
 
 #[test]
@@ -9,13 +12,13 @@ fn monthly_report_reads_stored_sets_without_listening_or_writing() {
     let set = r#"{"period":"2026-11","names":["acme/a","acme/b"]}"#;
     std::fs::write(root.join("seen/acme.2026-11.json"), set).unwrap();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_ikigai-name-server"))
-        .arg("--root")
-        .arg(&root)
-        .args(["--report", "2026-11", "--listen"])
-        .arg(listener.local_addr().unwrap().to_string())
-        .output()
-        .unwrap();
+    let output = bounded::output(
+        Command::new(env!("CARGO_BIN_EXE_ikigai-name-server"))
+            .arg("--root")
+            .arg(&root)
+            .args(["--report", "2026-11", "--listen"])
+            .arg(listener.local_addr().unwrap().to_string()),
+    );
     assert!(
         output.status.success(),
         "{}",
@@ -52,14 +55,14 @@ impl Fixture {
         std::fs::write(path, content).unwrap();
     }
     fn report(&self, flags: &[&str]) -> std::process::Output {
-        Command::new(env!("CARGO_BIN_EXE_ikigai-name-server"))
-            .arg("--root")
-            .arg(&self.0)
-            .arg("--report")
-            .arg("2026-11")
-            .args(flags)
-            .output()
-            .unwrap()
+        bounded::output(
+            Command::new(env!("CARGO_BIN_EXE_ikigai-name-server"))
+                .arg("--root")
+                .arg(&self.0)
+                .arg("--report")
+                .arg("2026-11")
+                .args(flags),
+        )
     }
 }
 impl Drop for Fixture {

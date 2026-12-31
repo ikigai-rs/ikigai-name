@@ -4,6 +4,9 @@
 //! each a different set of hosted identifiers, not three names for one. Every
 //! test here speaks raw HTTP so it can write the `Host` header it means.
 
+#[path = "support/bounded.rs"]
+mod bounded;
+
 use std::collections::BTreeSet;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -700,14 +703,14 @@ fn a_bad_tenant_configuration_stops_the_server() {
         "share files",
     ));
     for (args, says) in cases {
-        let out = Command::new(env!("CARGO_BIN_EXE_ikigai-name-server"))
-            .arg("--listen")
-            .arg("127.0.0.1:0")
-            .arg("--root")
-            .arg(&*root)
-            .args(&args)
-            .output()
-            .expect("run ikigai-name-server");
+        let out = bounded::output(
+            Command::new(env!("CARGO_BIN_EXE_ikigai-name-server"))
+                .arg("--listen")
+                .arg("127.0.0.1:0")
+                .arg("--root")
+                .arg(&*root)
+                .args(&args),
+        );
         assert_eq!(out.status.code(), Some(2), "{args:?}");
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(stderr.contains(says), "{args:?}: {stderr}");
