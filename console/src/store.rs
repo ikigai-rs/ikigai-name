@@ -32,6 +32,8 @@
 //! answer is not the one the history left has a version of its own, so a write that states the
 //! version read before the edit is refused, and so is one computed while the edit was saved.
 
+mod archive;
+
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Seek as _, SeekFrom, Write as _};

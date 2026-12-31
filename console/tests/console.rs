@@ -3148,3 +3148,41 @@ async fn with_no_dns_settings_setup_says_it_cannot_ask_and_why() {
     assert!(page.contains("--dns"), "{page}");
     assert!(!page.contains("Check again in a minute"), "{page}");
 }
+
+#[tokio::test]
+async fn the_default_export_is_a_domain_archive() {
+    let dir = dir();
+    let (_, kernel) = over(&dir);
+    let request = Request::new(Verb::Source, Iri::parse(&domain(HOST, ":export")).unwrap());
+    let answer = kernel.issue(request, &owner(HOST)).await.unwrap();
+    assert_eq!(answer.repr_type.media_type, "application/x-tar");
+}
+
+#[tokio::test]
+async fn a_program_can_still_ask_for_the_json_export() {
+    let dir = dir();
+    let at = serve(&dir).await;
+    let get = format!("GET /domain/name/{HOST}/export");
+    for (line, accept) in [
+        (get.clone(), "Accept: application/json"),
+        (format!("{get}?as=application/json"), "Accept: */*"),
+    ] {
+        let (code, answer) = send(at, &line, &[accept], "").await;
+        assert_eq!(code, 200, "{answer}");
+        let (headers, body) = answer.split_once("\r\n\r\n").unwrap();
+        assert!(headers
+            .to_lowercase()
+            .contains("content-type: application/json"));
+        let old: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(old["domain"]["name"], HOST);
+        assert_eq!(old["registry"], json!({"namespaces":[]}));
+        assert_eq!(old["change"], json!([]));
+    }
+    for accept in [PAGE, "Accept: */*", "Accept: application/x-tar"] {
+        let (code, answer) = send(at, &get, &[accept], "").await;
+        assert_eq!(code, 200);
+        assert!(answer
+            .to_lowercase()
+            .contains("content-type: application/x-tar"));
+    }
+}
