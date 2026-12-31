@@ -3153,7 +3153,7 @@ async fn with_no_dns_settings_setup_says_it_cannot_ask_and_why() {
 async fn the_default_export_is_a_domain_archive() {
     let dir = dir();
     let (_, kernel) = over(&dir);
-    let request = Request::new(Verb::Source, Iri::parse(&domain(HOST, ":export")).unwrap());
+    let request = Request::new(Verb::Source, Iri::parse(domain(HOST, ":export")).unwrap());
     let answer = kernel.issue(request, &owner(HOST)).await.unwrap();
     assert_eq!(answer.repr_type.media_type, "application/x-tar");
 }
@@ -3188,7 +3188,7 @@ async fn a_program_can_still_ask_for_the_json_export() {
 }
 
 async fn archive(kernel: &Kernel) -> Result<Vec<u8>, Error> {
-    let request = Request::new(Verb::Source, Iri::parse(&domain(HOST, ":export")).unwrap());
+    let request = Request::new(Verb::Source, Iri::parse(domain(HOST, ":export")).unwrap());
     let cap = Capability::scoped([format!("{}{HOST}", data::CAP_READ)]);
     Ok(kernel.issue(request, &cap).await?.bytes.to_vec())
 }
@@ -3319,7 +3319,7 @@ async fn a_second_server_answers_every_name_and_keeps_every_version() {
         let mut resources = vec![":name".to_owned(), ":change".to_owned()];
         resources.extend(changes.iter().map(|c| format!(":change:id:{}", c.id)));
         for tail in resources {
-            let request = Request::new(Verb::Source, Iri::parse(&domain(HOST, &tail)).unwrap());
+            let request = Request::new(Verb::Source, Iri::parse(domain(HOST, &tail)).unwrap());
             let old = first.issue(request.clone(), &owner(HOST)).await.unwrap();
             let new = second.issue(request, &owner(HOST)).await.unwrap();
             assert_eq!(old.bytes, new.bytes, "{tail}");
@@ -3363,7 +3363,7 @@ async fn only_the_owner_can_export_and_the_archive_omits_counts_and_visitors() {
             "someone",
         )
         .unwrap();
-    let request = Request::new(Verb::Source, Iri::parse(&domain(HOST, ":export")).unwrap());
+    let request = Request::new(Verb::Source, Iri::parse(domain(HOST, ":export")).unwrap());
     assert!(matches!(
         kernel.issue(request, &owner(OTHER)).await,
         Err(Error::NotFound(_))
@@ -3461,5 +3461,45 @@ async fn an_export_refuses_links_and_unsafe_paths() {
             .unwrap_err()
             .to_string()
             .contains(bad));
+    }
+}
+
+#[tokio::test]
+async fn an_export_carries_the_saved_repository_document_status_and_shape() {
+    let original = dir();
+    let (_, first) = over(&original);
+    let site = original.0.join("domain").join(HOST);
+    std::fs::write(
+        site.join("registry.json"),
+        json!({"namespaces":[{
+            "prefix":"acme/core", "owner":"urn:cap:name:admin:acme/core",
+            "strategy":"mirror", "origin":"urn:name:git:acme/core",
+            "repository":{"url":"https://example.org/acme/vocab","branch":"main",
+                "path":"vocab/core.ttl","shape":"urn:file:shapes.ttl","private":true}
+        }]})
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::create_dir(site.join("git")).unwrap();
+    let files = [
+        ("git/document.acme~2Fcore.ttl", VOCAB),
+        (
+            "git/status.acme~2Fcore.json",
+            r#"{"serving":{"version":"v1"}}"#,
+        ),
+        ("shapes.ttl", "# constraints"),
+    ];
+    for (name, text) in files {
+        std::fs::write(site.join(name), text).unwrap();
+    }
+    let copy = dir();
+    tar::Archive::new(archive(&first).await.unwrap().as_slice())
+        .unpack(&copy.0)
+        .unwrap();
+    for (name, text) in files {
+        assert_eq!(
+            std::fs::read(copy.0.join("domain").join(HOST).join(name)).unwrap(),
+            text.as_bytes()
+        );
     }
 }

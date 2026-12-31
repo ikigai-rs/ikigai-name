@@ -248,6 +248,27 @@ pub(crate) fn repository_refusal(raw: &serde_json::Value) -> Option<ClaimError> 
     ))
 }
 
+/// The directory under `--root`, or each tenant's directory, holding the last good copies.
+pub const GIT_DIR: &str = "git";
+
+/// The file behind a key of the store: `document:acme/core` is
+/// `git/document.acme~2Fcore.ttl`, and a status is JSON beside it.
+pub fn store_file(key: &str) -> Option<String> {
+    let (kind, prefix) = key.split_once(':')?;
+    let extension = match kind {
+        "document" => "ttl",
+        "status" => "json",
+        _ => return None,
+    };
+    if prefix.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "urn:file:{GIT_DIR}/{kind}.{}.{extension}",
+        secret_part(prefix)
+    ))
+}
+
 /// The IRI a namespace's document is served at, which its `source` or `origin` names.
 pub fn source_iri(prefix: &str) -> String {
     format!("{SOURCE_PREFIX}{prefix}")

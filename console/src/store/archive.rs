@@ -1,12 +1,13 @@
 //! Copy the files the registry names, never the contents of a directory.
-use std::collections::BTreeMap;
+use std::collections::{btree_map::Entry, BTreeMap};
 use std::fs::File;
 use std::io::{self, Read};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use ikigai_core::Error;
-use ikigai_name::registry::{Registry, Strategy};
+use ikigai_name::git::store_file;
+use ikigai_name::registry::{Limits, Namespace, Registry, Strategy};
 use rustix::fs::{openat, Mode, OFlags};
 
 use super::{misspelled, poisoned, table_file, Domain, Past, Store, REGISTRY};
@@ -36,6 +37,66 @@ fn read(root: &Path, relative: &Path, limit: usize) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Read a shared file once, but enforce each referencing namespace's limits
+/// and table rules, including any recovery key restrictions.
+fn include_namespace(
+    root: &Path,
+    host: &str,
+    ns: &Namespace,
+    limits: &Limits,
+    files: &mut BTreeMap<PathBuf, Vec<u8>>,
+) -> Result<(), Error> {
+    let site = Path::new("domain").join(host);
+    let mut include = |iri: &str, kind: &str, limit: usize, optional: bool| {
+        let refused = || {
+            Error::Endpoint(format!(
+                "The {kind} {iri:?} for {:?} could not be read. \
+                 Check the file in {host} and try the export again.",
+                ns.prefix
+            ))
+        };
+        let path = table_file(iri)
+            .filter(|p| !p.starts_with("seen"))
+            .ok_or_else(refused)?;
+        let bytes = match files.entry(site.join(path)) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => match read(root, entry.key(), limit) {
+                Ok(bytes) => entry.insert(bytes),
+                Err(e) if optional && e.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(_) => return Err(refused()),
+            },
+        };
+        if bytes.len() > limit {
+            return Err(refused());
+        }
+        if matches!(ns.strategy, Strategy::Redirect { .. }) {
+            ikigai_name::table::check(ns, bytes, limit).map_err(|_| refused())?;
+        }
+        Ok(())
+    };
+    let ceiling = limits.max_document_bytes;
+    if let Some(repo) = &ns.repository {
+        // The standalone server reads the last accepted copy. Its status
+        // can withdraw a hosted copy even when the document remains.
+        let file = |kind| store_file(&format!("{kind}:{}", ns.prefix)).expect("a checked prefix");
+        include(&file("document"), "document", ceiling, false)?;
+        include(&file("status"), "status file", usize::MAX, true)?;
+        include(&repo.shape, "shape", usize::MAX, false)?;
+    } else {
+        match &ns.strategy {
+            Strategy::Redirect {
+                table: Some(iri), ..
+            } => include(iri, "table", limits.max_table_bytes, false)?,
+            Strategy::Hosted { source: iri, .. } | Strategy::Mirror { origin: iri } => {
+                include(iri, "document", ceiling, false)?
+            }
+            _ => {}
+        }
+    }
+
+    Ok(())
+}
+
 fn pack(files: BTreeMap<PathBuf, Vec<u8>>) -> io::Result<Vec<u8>> {
     let mut tar = tar::Builder::new(Vec::new());
     for (path, bytes) in files {
@@ -63,38 +124,7 @@ impl Store {
         let registry = Registry::from_json(&bytes).map_err(|e| super::io(&registry_path, e))?;
         let mut files = BTreeMap::from([(registry_path, bytes)]);
         for ns in &registry.namespaces {
-            let (kind, iri, limit) = match &ns.strategy {
-                Strategy::Redirect {
-                    table: Some(iri), ..
-                } => ("table", iri, registry.limits.max_table_bytes),
-                Strategy::Hosted { source: iri, .. } | Strategy::Mirror { origin: iri } => {
-                    ("document", iri, registry.limits.max_document_bytes)
-                }
-                _ => continue,
-            };
-            let refused = || {
-                Error::Endpoint(format!(
-                    "The {kind} {iri:?} for {:?} could not be read. Check the file in {host} and try the export again.",
-                    ns.prefix
-                ))
-            };
-            let path = table_file(iri)
-                .filter(|p| !p.starts_with("seen"))
-                .ok_or_else(refused)?;
-            let path = site.join(path);
-            let bytes = match files.entry(path) {
-                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-                std::collections::btree_map::Entry::Vacant(entry) => {
-                    let bytes = read(&self.root, entry.key(), limit).map_err(|_| refused())?;
-                    entry.insert(bytes)
-                }
-            };
-            if bytes.len() > limit {
-                return Err(refused());
-            }
-            if matches!(ns.strategy, Strategy::Redirect { .. }) {
-                ikigai_name::table::check(ns, bytes, limit).map_err(|_| refused())?;
-            }
+            include_namespace(&self.root, host, ns, &registry.limits, &mut files)?;
         }
         // A domain set up by hand may have neither file yet. Use the same
         // no-follow reads here so a link cannot import another owner's history.
