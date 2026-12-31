@@ -3111,3 +3111,31 @@ async fn an_address_behind_a_cname_to_another_name_is_never_said() {
     assert!(!set.to_string().contains("10.9.8.7"), "{set}");
     assert_eq!(set["points"]["ok"], false);
 }
+
+#[tokio::test]
+async fn with_no_dns_settings_setup_says_it_cannot_ask_and_why() {
+    let dir = dir();
+    let store = Arc::new(Store::open(&dir.0).unwrap());
+    store.put_domain(HOST, None, AT, "test").unwrap();
+    // What `system_lookup` gives when the system has no DNS settings and no --dns is named.
+    let lookup = ikigai_name_console::dns::unable("no /etc/resolv.conf".into());
+    let kernel = kernel(store, Look::default(), "resolver.example".into(), lookup);
+    let set = ask(
+        &kernel,
+        &owner(HOST),
+        Verb::Source,
+        &domain(HOST, ":setup"),
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(set["proof"]["says"], "unknown", "{set}");
+    assert_eq!(set["points"]["says"], "unknown", "{set}");
+    assert!(
+        set["failed"][0]
+            .as_str()
+            .unwrap()
+            .contains("DNS cannot be asked: no /etc/resolv.conf"),
+        "{set}"
+    );
+}
