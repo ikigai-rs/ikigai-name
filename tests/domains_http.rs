@@ -1,12 +1,15 @@
 //! A domain added, suspended and restored while the server runs, and the certificate
 //! permission a TLS proxy asks, through the real binary (ledger #5413).
 
-use std::io::{BufRead, BufReader, Read, Write};
+#[path = "support/ready.rs"]
+mod ready;
+use ready::Printed;
+
+use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Child, Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 const OLD: &str = "iriref.org";
@@ -78,85 +81,10 @@ fn one_live() -> Scratch {
     root
 }
 
-/// What a running server printed, read off its stderr by a thread of its own.
-#[derive(Clone, Default)]
-struct Printed(Arc<(Mutex<Printing>, Condvar)>);
-
-#[derive(Default)]
-struct Printing {
-    text: String,
-    ended: bool,
-}
-
-impl Printed {
-    /// Collect everything `from` prints until it closes, so its pipe never fills.
-    fn collect(from: impl Read + Send + 'static) -> Printed {
-        let printed = Printed::default();
-        let shared = printed.clone();
-        std::thread::spawn(move || {
-            for line in BufReader::new(from).lines() {
-                let Ok(line) = line else { break };
-                let (lock, cvar) = &*shared.0;
-                let mut printing = lock.lock().expect("the printed text");
-                printing.text.push_str(&line);
-                printing.text.push('\n');
-                cvar.notify_all();
-            }
-            let (lock, cvar) = &*shared.0;
-            lock.lock().expect("the printed text").ended = true;
-            cvar.notify_all();
-        });
-        printed
-    }
-
-    fn text(&self) -> String {
-        self.0 .0.lock().expect("the printed text").text.clone()
-    }
-
-    /// The first line holding `marker`, or `None` once the stream ends without one
-    /// or `deadline` passes.
-    fn line_with(&self, marker: &str, deadline: Instant) -> Option<String> {
-        let (lock, cvar) = &*self.0;
-        let mut printing = lock.lock().expect("the printed text");
-        loop {
-            if let Some(line) = printing.text.lines().find(|l| l.contains(marker)) {
-                return Some(line.to_string());
-            }
-            let now = Instant::now();
-            if printing.ended || now >= deadline {
-                return None;
-            }
-            printing = cvar
-                .wait_timeout(printing, deadline - now)
-                .expect("the printed text")
-                .0;
-        }
-    }
-}
-
-/// How long a server may take to start, or a refused one to exit, on a busy machine.
-const START: Duration = Duration::from_secs(60);
-
-fn spawn_server(root: &Path, args: &[&str]) -> (Child, Printed) {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_ikigai-name-server"))
-        .arg("--listen")
-        .arg("127.0.0.1:0")
-        .arg("--root")
-        .arg(root)
-        .args(args)
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn ikigai-name-server");
-    let printed = Printed::collect(child.stderr.take().expect("the server's stderr"));
-    (child, printed)
-}
-
-/// The address after `before` in `line`, up to `after`.
-fn addr_in(line: &str, before: &str, after: &str) -> Option<SocketAddr> {
-    let (_, rest) = line.split_once(before)?;
-    let (addr, _) = rest.split_once(after)?;
-    addr.parse().ok()
+fn server_command(root: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ikigai-name-server"));
+    command.arg("--root").arg(root).args(args);
+    command
 }
 
 struct Server {
@@ -173,31 +101,22 @@ impl Server {
     /// other process can take the port between a test choosing it and the server
     /// binding it.
     fn start(root: &Path, args: &[&str]) -> Server {
-        Server::start_or_exit(root, args).unwrap_or_else(|printed| {
-            panic!("ikigai-name-server {args:?} never said it listened; it printed:\n{printed}")
-        })
+        Server::from(ready::listening(&mut server_command(root, args), None))
     }
 
     /// The server once it says it listens, or what it printed if it exited first.
-    /// A server that does neither within [`START`] is stopped and fails the test.
+    /// A server that does neither within [`ready::START`] is stopped and fails the test.
     fn start_or_exit(root: &Path, args: &[&str]) -> Result<Server, String> {
-        let (mut child, printed) = spawn_server(root, args);
-        let ready = printed.line_with(" → ", Instant::now() + START);
-        let Some(line) = ready else {
-            // The stream ended (it exited) or the deadline passed (it hangs).
-            let _ = child.kill();
-            let status = child.wait().expect("the server's exit");
-            return Err(format!("({status})\n{}", printed.text()));
-        };
-        let addr = addr_in(&line, "ikigai-name-server: ", " → ")
-            .unwrap_or_else(|| panic!("no listening address in {line:?}"));
-        let ask = addr_in(&line, "certificate permission on ", "/certificate");
-        Ok(Server {
-            child,
-            addr,
-            ask,
-            printed,
-        })
+        ready::start(&mut server_command(root, args), None).map(Server::from)
+    }
+
+    fn from(ready: ready::Ready) -> Server {
+        Server {
+            child: ready.child,
+            addr: ready.addr,
+            ask: ready.ask,
+            printed: ready.printed,
+        }
     }
 
     /// How many lines the server has printed that hold `text`.
@@ -240,8 +159,8 @@ impl Server {
 /// starts, or takes longer than [`START`] to exit, fails the test with what it printed
 /// rather than waiting on it.
 fn refused(root: &Path, args: &[&str]) -> Output {
-    let (mut child, printed) = spawn_server(root, args);
-    let deadline = Instant::now() + START;
+    let (mut child, printed) = ready::spawn(&mut server_command(root, args), None);
+    let deadline = Instant::now() + ready::START;
     let status = loop {
         if let Some(status) = child.try_wait().expect("poll the server") {
             break status;
@@ -257,7 +176,7 @@ fn refused(root: &Path, args: &[&str]) -> Output {
         std::thread::sleep(Duration::from_millis(25));
     };
     // The stream ends once the process has exited; wait for the last of it.
-    let _ = printed.line_with("\u{0}", Instant::now() + Duration::from_secs(5));
+    printed.ended(Instant::now() + Duration::from_secs(5));
     Output {
         status,
         stdout: Vec::new(),

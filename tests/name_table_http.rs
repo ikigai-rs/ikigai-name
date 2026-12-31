@@ -4,10 +4,13 @@
 //! private namespace, a bad and a missing table, and what a stranger and the log read.
 //! The measurement at the end is run by hand.
 
+#[path = "support/ready.rs"]
+mod ready;
+
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -66,22 +69,6 @@ fn scratch_root() -> PathBuf {
     ))
 }
 
-/// Whether an HTTP server answers at `addr`. A connection alone proves nothing: the
-/// port just released stays open in any child another test has forked but not yet
-/// exec'd, which accepts the connection and then closes it, before this server listens.
-fn answers_http(addr: SocketAddr) -> bool {
-    let Ok(mut stream) = TcpStream::connect(addr) else {
-        return false;
-    };
-    let probe = "OPTIONS /-/style HTTP/1.1\r\nHost: probe.example\r\nConnection: close\r\n\r\n";
-    let timeout = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let mut answer = [0u8; 9];
-    timeout.is_ok()
-        && stream.write_all(probe.as_bytes()).is_ok()
-        && stream.read_exact(&mut answer).is_ok()
-        && answer == *b"HTTP/1.1 "
-}
-
 /// A running server over a scratch root, killed and cleaned up on drop.
 struct Server {
     child: Child,
@@ -96,42 +83,16 @@ impl Server {
         for (name, text) in files {
             std::fs::write(root.join(name), text).expect("a file");
         }
-        let log = std::fs::File::create(root.join("server.log")).expect("a log");
-
-        // An ephemeral port, released for the server to take. Another process
-        // could take it in between; the server would then fail to bind and
-        // exit, which the check after the readiness wait reports.
-        let addr = TcpListener::bind("127.0.0.1:0")
-            .and_then(|l| l.local_addr())
-            .expect("an ephemeral port");
-
-        let child = Command::new(env!("CARGO_BIN_EXE_ikigai-name-server"))
-            .arg("--listen")
-            .arg(addr.to_string())
-            .arg("--root")
-            .arg(&root)
-            .args(args)
-            .stdout(Stdio::null())
-            .stderr(Stdio::from(log))
-            .spawn()
-            .expect("spawn ikigai-name-server");
-        let mut server = Server { child, addr, root };
-
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while !answers_http(server.addr) {
-            if let Some(status) = server.child.try_wait().expect("poll the server") {
-                panic!("ikigai-name-server exited before listening: {status}");
-            }
-            assert!(Instant::now() < deadline, "server never listened");
-            std::thread::sleep(Duration::from_millis(25));
+        // A port the server picks itself, read from the line it prints once it
+        // listens: none is released here for another process to take first.
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ikigai-name-server"));
+        command.arg("--root").arg(&root).args(args);
+        let ready = ready::listening(&mut command, Some(&root.join("server.log")));
+        Server {
+            child: ready.child,
+            addr: ready.addr,
+            root,
         }
-        if let Some(status) = server.child.try_wait().expect("poll the server") {
-            panic!(
-                "ikigai-name-server exited (port {} taken?): {status}",
-                server.addr
-            );
-        }
-        server
     }
 
     /// One `GET`, `Connection: close`, read to EOF.
