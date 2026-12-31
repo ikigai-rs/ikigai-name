@@ -49,6 +49,13 @@ const said = [(await p.textContent("main p.ui-note")).trim(), (await p.textConte
 ok(said[0].startsWith("id/book has changed") && !said[1].includes("conflict"), "a late save says why: " + said.join(" / "));
 await shot("late"); await audit(p, "a late save");
 await p.goto(B + D + "/change"); await shot("history"); await audit(p, "history");
+const archive = p.getByRole("link", { name: "Download the domain and its history (tar archive)" });
+for (let i = 0; i < 60 && !(await archive.evaluate(a => a === document.activeElement)); i++) {
+  await p.keyboard.press("Tab");
+}
+ok(await archive.evaluate(a => a === document.activeElement), "Tab reaches the domain download");
+const [copy] = await Promise.all([p.waitForEvent("download"), p.keyboard.press("Enter")]);
+ok(await copy.failure() === null && copy.url().endsWith(D + "/export"), "Enter downloads the archive");
 await p.click("main tbody tr:nth-child(2) a"); await p.waitForLoadState(); await shot("change"); await audit(p, "change");
 await p.click("text=Check the undo"); await p.waitForLoadState(); await audit(p, "undo");
 await p.click("text=Make the change"); await p.waitForSelector("text=Saved.");

@@ -32,6 +32,8 @@
 //! answer is not the one the history left has a version of its own, so a write that states the
 //! version read before the edit is refused, and so is one computed while the edit was saved.
 
+mod archive;
+
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Seek as _, SeekFrom, Write as _};
@@ -251,6 +253,18 @@ pub struct Domain {
     /// Who put it in this state.
     #[serde(default)]
     pub by: String,
+}
+
+impl Domain {
+    /// A domain set up by hand has a registry and no console record.
+    fn manual(host: &str) -> Self {
+        Self {
+            name: host.to_string(),
+            state: State::Live,
+            since: String::new(),
+            by: String::new(),
+        }
+    }
 }
 
 /// Where a domain is in its life.
@@ -2038,12 +2052,7 @@ impl Store {
         let path = self.state_path(host, "domain.json");
         match fs::read(&path) {
             Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| io(&path, e)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Domain {
-                name: host.to_string(),
-                state: State::Live,
-                since: String::new(),
-                by: String::new(),
-            }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Domain::manual(host)),
             Err(e) => Err(io(&path, e)),
         }
     }

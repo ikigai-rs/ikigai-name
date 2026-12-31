@@ -21,16 +21,15 @@ use ikigai_core::{
     InvokeFuture, Iri, Kernel, Request, Verb,
 };
 use ikigai_http::{HttpBody, HttpRequest as OutboundRequest, HttpResponse, HttpTransport};
-use ikigai_name::git::{hook_secret, token_secret, verify_push, Forge, ForgeKind, CAP_REFRESH};
+use ikigai_name::git::{
+    hook_secret, store_file, token_secret, verify_push, Forge, ForgeKind, CAP_REFRESH, GIT_DIR,
+};
 use ikigai_name::tenant::tenant_scope;
 use ikigai_name::Registry;
 use ikigai_secret::Backend;
 use ikigai_web::{HttpRequest, Refusal};
 
-use super::{file_part, request_host};
-
-/// The directory under `--root`, or each tenant's directory, holding the last good copies.
-pub const GIT_DIR: &str = "git";
+use super::request_host;
 
 /// The path a push webhook is sent to, with the prefix after it.
 pub const HOOK_PATH: &str = "/-/git/";
@@ -151,24 +150,6 @@ pub fn parse_forge(text: &str) -> Option<Forge> {
         kind,
         api: api.unwrap_or(default_api),
     })
-}
-
-/// The file behind a key of the store: `document:acme/core` is
-/// `git/document.acme~2Fcore.ttl`, and a status is JSON beside it.
-fn store_file(key: &str) -> Option<String> {
-    let (kind, prefix) = key.split_once(':')?;
-    let extension = match kind {
-        "document" => "ttl",
-        "status" => "json",
-        _ => return None,
-    };
-    if prefix.is_empty() {
-        return None;
-    }
-    Some(format!(
-        "urn:file:{GIT_DIR}/{kind}.{}.{extension}",
-        file_part(prefix)
-    ))
 }
 
 /// Bind the last good copies onto files, through the kernel, as the registry is.

@@ -15,9 +15,9 @@
 //! | `…:trial` | `…/trial` | what a change would do; writes nothing |
 //! | `…:resolution` | `…/resolution` | what the resolver answers for a name |
 //! | `…:setup` | `…/setup` | what is done and missing before names answer |
-//! | `…:export` | `…/export` | the registry and the history |
+//! | `…:export` | `…/export` | a tar archive, or the registry and history as JSON |
 //!
-//! Each answers JSON to a program and a page to a browser, from the same resource, and
+//! Except for the export, each answers JSON to a program and a page to a browser, from the same resource, and
 //! `?description` on any of them answers its OpenAPI description.
 
 pub mod data;

@@ -35,6 +35,7 @@ pub const CAP_OPERATE: &str = "urn:cap:name:domain:operate";
 pub const ADDRESS: &str = "urn:name:console:address:host:";
 
 pub(crate) const HTML: &str = "text/html";
+const TAR: &str = "application/x-tar";
 const JSON: &str = "application/json";
 const FORM: &str = "application/x-www-form-urlencoded";
 const STRING: &str = "http://www.w3.org/2001/XMLSchema#string";
@@ -1096,6 +1097,9 @@ fn export(store: Arc<Store>) -> FnEndpoint {
         let host = readable(inv)?;
         inv.depends_on(DOMAIN);
         inv.depends_on(history(&host));
+        if !inv.optional_str("as")?.is_some_and(|kind| kind.eq_ignore_ascii_case(JSON)) {
+            return Ok(Representation::new(ReprType::new(TAR), store.archive(&host)?));
+        }
         json_rep(&json!({
             "domain": store.domain(&host)?,
             "registry": store.registry(&host)?,
@@ -1106,9 +1110,9 @@ fn export(store: Arc<Store>) -> FnEndpoint {
         about(
             "domain-export",
             "Everything about a domain",
-            "The registry as any copy of the resolver reads it, and the whole history.",
+            "Download the registry, tables, documents and history as a tar archive. JSON includes only the domain record, registry and history.",
         )
-        .action(read("the registry and the history").output(JSON)),
+        .action(read("a copy of the domain").output(TAR).output(JSON)),
     )
 }
 

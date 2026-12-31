@@ -930,7 +930,7 @@ async fn changes(inv: &Invocation<'_>, host: &str, arg: &str) -> Result<Node, Er
         said.push(link("The newest changes to every name", &at));
     }
     said.push(link(
-        "Take a copy of everything (JSON)",
+        "Download the domain and its history (tar archive)",
         &format!("{}/export", domain_href(host)),
     ));
     Ok(page("History", said))

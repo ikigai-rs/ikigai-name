@@ -1317,6 +1317,14 @@ it runs on. A domain's setup asks for a TXT record at `_ikigai-name.{host}` that
 adding it controls it, and reads the domain's CNAME or, at a zone's top, its addresses: see
 [Proving a domain is yours](console/README.md#proving-a-domain-is-yours).
 
+The [domain export](console/README.md#moving-a-domain) gives its owner a private tar archive
+of the whole domain, including its registry, tables, documents and console history. Unpack it
+to run another server or continue editing with the same versions. The proposed
+[Read-only off-ramp](docs/design/ipfs-resolution.md#read-only-off-ramp) publishes a signed
+checkpoint for readers to verify an owner-approved public snapshot on IPFS at a stated cutoff.
+It includes no inferred history. Owners can move now without publishing or signing anything,
+and the public release can be built independently without disclosing private records.
+
 ## Known limitations
 
 - **The standalone server serves names of at most 16 path segments.** A longer path is

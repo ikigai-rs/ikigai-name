@@ -3148,3 +3148,358 @@ async fn with_no_dns_settings_setup_says_it_cannot_ask_and_why() {
     assert!(page.contains("--dns"), "{page}");
     assert!(!page.contains("Check again in a minute"), "{page}");
 }
+
+#[tokio::test]
+async fn the_default_export_is_a_domain_archive() {
+    let dir = dir();
+    let (_, kernel) = over(&dir);
+    let request = Request::new(Verb::Source, Iri::parse(domain(HOST, ":export")).unwrap());
+    let answer = kernel.issue(request, &owner(HOST)).await.unwrap();
+    assert_eq!(answer.repr_type.media_type, "application/x-tar");
+}
+
+#[tokio::test]
+async fn a_program_can_still_ask_for_the_json_export() {
+    let dir = dir();
+    let at = serve(&dir).await;
+    let get = format!("GET /domain/name/{HOST}/export");
+    for (line, accept) in [
+        (get.clone(), "Accept: application/json"),
+        (format!("{get}?as=application/json"), "Accept: */*"),
+    ] {
+        let (code, answer) = send(at, &line, &[accept], "").await;
+        assert_eq!(code, 200, "{answer}");
+        let (headers, body) = answer.split_once("\r\n\r\n").unwrap();
+        assert!(headers
+            .to_lowercase()
+            .contains("content-type: application/json"));
+        let old: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(old["domain"]["name"], HOST);
+        assert_eq!(old["registry"], json!({"namespaces":[]}));
+        assert_eq!(old["change"], json!([]));
+    }
+    for accept in [PAGE, "Accept: */*", "Accept: application/x-tar"] {
+        let (code, answer) = send(at, &get, &[accept], "").await;
+        assert_eq!(code, 200);
+        assert!(answer
+            .to_lowercase()
+            .contains("content-type: application/x-tar"));
+    }
+}
+
+async fn archive(kernel: &Kernel) -> Result<Vec<u8>, Error> {
+    let request = Request::new(Verb::Source, Iri::parse(domain(HOST, ":export")).unwrap());
+    let cap = Capability::scoped([format!("{}{HOST}", data::CAP_READ)]);
+    Ok(kernel.issue(request, &cap).await?.bytes.to_vec())
+}
+
+fn with_documents(dir: &Dir) -> (Arc<Store>, Arc<Kernel>, PathBuf) {
+    let (store, kernel, table) = tabled(dir);
+    let site = table.parent().unwrap();
+    let mut registry = store.registry(HOST).unwrap();
+    let entries = registry["namespaces"].as_array_mut().unwrap();
+    for (prefix, strategy, key) in [("vocab", "hosted", "source"), ("copy", "mirror", "origin")] {
+        entries.push(
+            json!({"prefix":prefix, "owner":format!("urn:cap:name:admin:{prefix}"),
+            "strategy":strategy, (key):"urn:file:docs/caf%C3%A9.ttl"}),
+        );
+    }
+    std::fs::write(site.join("registry.json"), registry.to_string()).unwrap();
+    std::fs::create_dir(site.join("docs")).unwrap();
+    std::fs::write(site.join("docs/café.ttl"), VOCAB).unwrap();
+    (store, kernel, table)
+}
+
+const VOCAB: &str = "<https://id.example.org/vocab/a> <https://example.org/title> \"Café\" .\n";
+
+#[cfg(feature = "resolver")]
+#[path = "../../tests/support/ready.rs"]
+mod ready;
+
+#[cfg(feature = "resolver")]
+#[tokio::test]
+async fn a_second_server_answers_every_name_and_keeps_every_version() {
+    use std::io::{Read, Write};
+    use std::process::Command;
+
+    struct Server(ready::Ready);
+    impl Drop for Server {
+        fn drop(&mut self) {
+            let _ = self.0.child.kill();
+            let _ = self.0.child.wait();
+        }
+    }
+    fn start(root: &Dir) -> Server {
+        let binary =
+            std::path::Path::new(env!("CARGO_BIN_EXE_ikigai-name-console")).with_file_name(
+                format!("ikigai-name-server{}", std::env::consts::EXE_SUFFIX),
+            );
+        let mut command = Command::new(binary);
+        command
+            .arg("--root")
+            .arg(root.0.join("domain"))
+            .args(["--tenant", HOST]);
+        Server(ready::listening(&mut command, None))
+    }
+    fn get(server: &Server, name: &str) -> Vec<u8> {
+        let mut stream = std::net::TcpStream::connect(server.0.addr).unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(20)))
+            .unwrap();
+        write!(
+            stream,
+            "GET /{name} HTTP/1.1\r\nHost: {HOST}\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).unwrap();
+        raw
+    }
+
+    let original = dir();
+    let (store, _, _) = with_documents(&original);
+    let before = start(&original);
+    for (batch, by, last, status_new) in [
+        (
+            vec![
+                point("id/ann", "https://example.org/2"),
+                point("doc/new", "https://example.org/new"),
+            ],
+            "ann",
+            2,
+            303,
+        ),
+        (vec![retire("doc/new", "superseded")], "ben", 3, 410),
+        (vec![undo(3)], "ann", 4, 303),
+    ] {
+        store.commit(HOST, &batch, AT, by).unwrap();
+        let first = kernel(
+            store.clone(),
+            Look::default(),
+            "resolver.example".into(),
+            lookup(),
+        );
+        let copy = dir();
+        tar::Archive::new(archive(&first).await.unwrap().as_slice())
+            .unpack(&copy.0)
+            .unwrap();
+        let after = start(&copy);
+        for (path, status) in [
+            ("id/ann", 302),
+            ("id/gone", 410),
+            ("id/missing", 404),
+            ("doc/a", 303),
+            ("doc/new", status_new),
+            ("vocab", 200),
+            ("vocab/a", 200),
+            ("copy", 200),
+        ] {
+            let answer = get(&before, path);
+            assert!(
+                answer.starts_with(format!("HTTP/1.1 {status}").as_bytes()),
+                "{path}: {answer:?}"
+            );
+            if status == 200 {
+                assert!(answer.ends_with(VOCAB.as_bytes()));
+            }
+            assert_eq!(get(&after, path), answer, "{path}");
+        }
+
+        let restored = Arc::new(Store::open(&copy.0).unwrap());
+        assert_eq!(restored.hosts().unwrap(), [HOST]);
+        assert_eq!(restored.rows(HOST).unwrap(), store.rows(HOST).unwrap());
+        let second = kernel(
+            restored,
+            Look::default(),
+            "resolver.example".into(),
+            lookup(),
+        );
+        let changes = store.changes(HOST).unwrap();
+        assert_eq!(changes.len(), last);
+        let mut resources = vec![":name".to_owned(), ":change".to_owned()];
+        resources.extend(changes.iter().map(|c| format!(":change:id:{}", c.id)));
+        for tail in resources {
+            let request = Request::new(Verb::Source, Iri::parse(domain(HOST, &tail)).unwrap());
+            let old = first.issue(request.clone(), &owner(HOST)).await.unwrap();
+            let new = second.issue(request, &owner(HOST)).await.unwrap();
+            assert_eq!(old.bytes, new.bytes, "{tail}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_unreadable_table_or_document_refuses_the_whole_export_by_name() {
+    let dir = dir();
+    let (_, kernel, table) = with_documents(&dir);
+    let doc = table.parent().unwrap().join("docs/café.ttl");
+    // A previous success must never hide an unreadable file.
+    archive(&kernel).await.unwrap();
+    for (file, kind, iri, prefix) in [
+        (table, "table", "urn:file:id.names.json", "id"),
+        (doc, "document", "urn:file:docs/caf%C3%A9.ttl", "vocab"),
+    ] {
+        let bytes = std::fs::read(&file).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        let Error::Endpoint(reason) = archive(&kernel).await.unwrap_err() else {
+            panic!("expected an export refusal");
+        };
+        assert_eq!(reason, format!(
+            "The {kind} {iri:?} for {prefix:?} could not be read. Check the file in {HOST} and try the export again."
+        ));
+        std::fs::write(&file, bytes).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn only_the_owner_can_export_and_the_archive_omits_counts_and_visitors() {
+    let dir = dir();
+    let (store, kernel, table) = with_documents(&dir);
+    let site = table.parent().unwrap();
+    store
+        .commit(
+            OTHER,
+            &[point("id/other", "https://example.org/private")],
+            AT,
+            "someone",
+        )
+        .unwrap();
+    let request = Request::new(Verb::Source, Iri::parse(domain(HOST, ":export")).unwrap());
+    assert!(matches!(
+        kernel.issue(request, &owner(OTHER)).await,
+        Err(Error::NotFound(_))
+    ));
+    let original = archive(&kernel).await.unwrap();
+    std::fs::create_dir(site.join("seen")).unwrap();
+    std::fs::write(site.join("seen/id.2026-12.json"), r#"["visitor"]"#).unwrap();
+    std::fs::write(site.join("access.log"), "visitor").unwrap();
+    assert_eq!(archive(&kernel).await.unwrap(), original);
+    let mut registry = store.registry(HOST).unwrap();
+    registry["namespaces"][2]["source"] = json!("urn:file:seen/id.2026-12.json");
+    std::fs::write(site.join("registry.json"), registry.to_string()).unwrap();
+    assert!(archive(&kernel)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("seen/id.2026-12.json"));
+}
+
+#[tokio::test]
+async fn an_export_is_repeatable_relative_and_has_each_regular_file_once() {
+    let dir = dir();
+    let (_, kernel, table) = with_documents(&dir);
+    let first = archive(&kernel).await.unwrap();
+    // Change only the file's metadata.
+    std::fs::File::open(&table)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH)
+        .unwrap();
+    assert_eq!(archive(&kernel).await.unwrap(), first);
+    let mut tar = tar::Archive::new(first.as_slice());
+    let paths: Vec<_> = tar
+        .entries()
+        .unwrap()
+        .map(|item| {
+            let entry = item.unwrap();
+            assert!(entry.header().entry_type().is_file());
+            assert!(entry.link_name().unwrap().is_none());
+            assert_eq!(entry.header().mtime().unwrap(), 0);
+            assert_eq!(entry.header().mode().unwrap(), 0o600);
+            entry.path().unwrap().to_str().unwrap().to_owned()
+        })
+        .collect();
+    assert_eq!(
+        paths,
+        [
+            format!("console/{HOST}/change.jsonl"),
+            format!("console/{HOST}/domain.json"),
+            format!("domain/{HOST}/docs/café.ttl"),
+            format!("domain/{HOST}/id.names.json"),
+            format!("domain/{HOST}/registry.json"),
+        ]
+    );
+    std::fs::write(table.parent().unwrap().join("docs/café.ttl"), "# edited").unwrap();
+    assert_ne!(archive(&kernel).await.unwrap(), first);
+}
+
+#[tokio::test]
+async fn an_export_refuses_links_and_unsafe_paths() {
+    use std::os::unix::fs::symlink;
+    let dir = dir();
+    let (store, kernel, table) = with_documents(&dir);
+    let site = table.parent().unwrap();
+    let mut registry = store.registry(HOST).unwrap();
+    let outside = dir.0.join("outside");
+    std::fs::rename(site.join("docs"), &outside).unwrap();
+    symlink(&outside, site.join("docs")).unwrap();
+    assert!(archive(&kernel)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("document"));
+    std::fs::remove_file(site.join("docs")).unwrap();
+    std::fs::rename(&outside, site.join("docs")).unwrap();
+    std::fs::rename(&table, &outside).unwrap();
+    for link in [symlink::<&PathBuf, &PathBuf>, std::fs::hard_link] {
+        link(&outside, &table).unwrap();
+        assert!(archive(&kernel)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("table"));
+        std::fs::remove_file(&table).unwrap();
+    }
+    for bad in [
+        "urn:file:../../outside",
+        "urn:file:/outside",
+        "urn:file:a/%2E%2E/outside",
+        "urn:file:a%5Cb",
+    ] {
+        registry["namespaces"][0]["table"] = json!(bad);
+        std::fs::write(site.join("registry.json"), registry.to_string()).unwrap();
+        assert!(archive(&kernel)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains(bad));
+    }
+}
+
+#[tokio::test]
+async fn an_export_carries_the_saved_repository_document_status_and_shape() {
+    let original = dir();
+    let (_, first) = over(&original);
+    let site = original.0.join("domain").join(HOST);
+    std::fs::write(
+        site.join("registry.json"),
+        json!({"namespaces":[{
+            "prefix":"acme/core", "owner":"urn:cap:name:admin:acme/core",
+            "strategy":"mirror", "origin":"urn:name:git:acme/core",
+            "repository":{"url":"https://example.org/acme/vocab","branch":"main",
+                "path":"vocab/core.ttl","shape":"urn:file:shapes.ttl","private":true}
+        }]})
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::create_dir(site.join("git")).unwrap();
+    let files = [
+        ("git/document.acme~2Fcore.ttl", VOCAB),
+        (
+            "git/status.acme~2Fcore.json",
+            r#"{"serving":{"version":"v1"}}"#,
+        ),
+        ("shapes.ttl", "# constraints"),
+    ];
+    for (name, text) in files {
+        std::fs::write(site.join(name), text).unwrap();
+    }
+    let copy = dir();
+    tar::Archive::new(archive(&first).await.unwrap().as_slice())
+        .unpack(&copy.0)
+        .unwrap();
+    for (name, text) in files {
+        assert_eq!(
+            std::fs::read(copy.0.join("domain").join(HOST).join(name)).unwrap(),
+            text.as_bytes()
+        );
+    }
+}

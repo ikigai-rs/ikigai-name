@@ -26,6 +26,7 @@ fn suite() -> Suite {
     let about = |id: &str, verb| Fixture::new(id, verb).binding("host", HOST);
     let new = r#"{"name": "id/new", "target": "https://example.org/new"}"#;
     suite = suite
+        .fixture(about("domain-export", Verb::Source).arg("as", "application/json"))
         .fixture(about("domain-change", Verb::Sink).arg("content", new))
         .fixture(about("domain-change-id", Verb::Source).binding("id", "1"))
         .fixture(about("domain-resolution", Verb::Source).arg("name", "id/a"))
