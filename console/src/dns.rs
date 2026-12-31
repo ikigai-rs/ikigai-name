@@ -1,0 +1,327 @@
+//! What DNS says about a domain, and the record that proves a person controls it.
+//!
+//! The questions go to the machine's own name servers, or to the ones the operator names with
+//! `--dns`; never to one a caller names. Each has a deadline, and each caller and each domain may
+//! ask only so many in a minute. An answer is data: its length is bounded here, it is escaped
+//! where it is shown, and it reaches no shell and no file name.
+//!
+//! Nothing here records who asked about what: the limits count questions in memory, for a minute.
+
+use std::collections::{HashMap, VecDeque};
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
+use std::net::{IpAddr, SocketAddr};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use hickory_resolver::config::{ConnectionConfig, NameServerConfig, ResolverConfig, ResolverOpts};
+use hickory_resolver::net::runtime::TokioRuntimeProvider;
+use hickory_resolver::proto::rr::{RData, RecordType};
+use hickory_resolver::TokioResolver;
+use hmac::{Hmac, Mac};
+use serde::Serialize;
+use sha2::Sha256;
+
+/// The name of the record that proves control, before the domain.
+pub const PROOF_LABEL: &str = "_ikigai-name";
+/// What a proof's value starts with.
+pub const PROOF_PREFIX: &str = "ikigai-name-proof=";
+/// How long one question may take.
+pub const DEADLINE: Duration = Duration::from_secs(3);
+/// The most records of one kind kept from an answer.
+pub const MOST_RECORDS: usize = 16;
+/// The most characters kept of one record; a longer one is cut and marked.
+pub const LONGEST: usize = 300;
+/// Setup checks one caller may ask for in a minute.
+pub const PER_PERSON: usize = 30;
+/// Setup checks of one domain, by anyone, in a minute.
+pub const PER_DOMAIN: usize = 20;
+const WINDOW: Duration = Duration::from_secs(60);
+/// How long an answer is used again before DNS is asked again. A page is drawn from the same
+/// resource more than once, and one look at it is one check.
+pub const FRESH: Duration = Duration::from_secs(2);
+
+/// What DNS answered for one name. `failed` says why there is no answer, when there is none.
+#[derive(Clone, Debug, Default, Serialize, serde::Deserialize, PartialEq)]
+pub struct Records {
+    /// The addresses, after any CNAME.
+    pub addresses: Vec<IpAddr>,
+    /// The CNAME at the name itself, without its final dot.
+    pub cname: Vec<String>,
+    /// Each TXT record, its strings joined.
+    pub txt: Vec<String>,
+    /// Whether the name holds an SOA record: the top of a zone, where a CNAME cannot be.
+    pub zone_top: bool,
+    /// A question that had no answer in time, or failed, in words.
+    pub failed: Vec<String>,
+}
+
+/// Which records to ask for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Ask {
+    /// Addresses, CNAME and SOA: where a host points.
+    Points,
+    /// TXT alone: the proof.
+    Txt,
+}
+
+/// Asks DNS about a name. The program uses [`resolver`]; a test may give its own.
+pub type Lookup = Arc<
+    dyn Fn(String, Ask) -> std::pin::Pin<Box<dyn std::future::Future<Output = Records> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// A lookup through the machine's own name servers, or `servers` when the operator names them.
+pub fn resolver(servers: &[SocketAddr]) -> Result<Lookup, String> {
+    let mut builder = if servers.is_empty() {
+        TokioResolver::builder_tokio().map_err(|e| format!("the system's DNS settings: {e}"))?
+    } else {
+        let named = servers
+            .iter()
+            .map(|at| {
+                let mut udp = ConnectionConfig::udp();
+                udp.port = at.port();
+                let mut tcp = ConnectionConfig::tcp();
+                tcp.port = at.port();
+                NameServerConfig::new(at.ip(), true, vec![udp, tcp])
+            })
+            .collect();
+        TokioResolver::builder_with_config(
+            ResolverConfig::from_name_servers(named),
+            TokioRuntimeProvider::default(),
+        )
+    };
+    let mut opts = ResolverOpts::default();
+    opts.timeout = DEADLINE;
+    opts.attempts = 1;
+    // The page is watched while a record is being made: every check asks again.
+    opts.cache_size = 0;
+    opts.ndots = 0;
+    opts.edns0 = true;
+    *builder.options_mut() = opts;
+    let resolver = Arc::new(builder.build().map_err(|e| e.to_string())?);
+    // The questions and their deadlines run on the runtime that made the resolver: a kernel may
+    // poll an endpoint where tokio's timers do not, and a deadline that never fires is none.
+    let runtime = tokio::runtime::Handle::try_current()
+        .map_err(|_| "DNS needs a tokio runtime".to_string())?;
+    Ok(Arc::new(move |name: String, ask: Ask| {
+        let resolver = resolver.clone();
+        let asked = runtime.spawn(async move { ask_all(&resolver, &name, ask).await });
+        Box::pin(async move {
+            asked.await.unwrap_or_else(|_| Records {
+                failed: vec!["the question stopped".into()],
+                ..Records::default()
+            })
+        })
+    }))
+}
+
+async fn ask_all(resolver: &TokioResolver, name: &str, ask: Ask) -> Records {
+    let fqdn = format!("{}.", name.trim_end_matches('.'));
+    let kinds: &[RecordType] = match ask {
+        Ask::Points => &[
+            RecordType::CNAME,
+            RecordType::SOA,
+            RecordType::A,
+            RecordType::AAAA,
+        ],
+        Ask::Txt => &[RecordType::TXT],
+    };
+    let asked = kinds.iter().map(|kind| {
+        let fqdn = fqdn.clone();
+        async move {
+            let answer =
+                tokio::time::timeout(DEADLINE, resolver.lookup(fqdn.as_str(), *kind)).await;
+            (*kind, answer)
+        }
+    });
+    let mut found = Records::default();
+    for (kind, answer) in futures::future::join_all(asked).await {
+        let lookup = match answer {
+            Err(_) => {
+                found.failed.push(format!(
+                    "no answer for {kind} in {} seconds",
+                    DEADLINE.as_secs()
+                ));
+                continue;
+            }
+            Ok(Err(e)) => {
+                if e.is_no_records_found() || e.is_nx_domain() {
+                    continue;
+                }
+                let said = if e.to_string().contains("timed out") {
+                    format!("no answer for {kind} in {} seconds", DEADLINE.as_secs())
+                } else {
+                    format!("no answer for {kind}")
+                };
+                found.failed.push(said);
+                continue;
+            }
+            Ok(Ok(lookup)) => lookup,
+        };
+        for record in lookup.answers() {
+            let at_name = record
+                .name
+                .to_ascii()
+                .trim_end_matches('.')
+                .eq_ignore_ascii_case(name.trim_end_matches('.'));
+            match &record.data {
+                RData::A(a) if kind == RecordType::A => found.addresses.push(IpAddr::V4(a.0)),
+                RData::AAAA(a) if kind == RecordType::AAAA => found.addresses.push(IpAddr::V6(a.0)),
+                RData::CNAME(c) if kind == RecordType::CNAME && at_name => found
+                    .cname
+                    .push(bounded(c.0.to_ascii().trim_end_matches('.'))),
+                RData::SOA(_) if kind == RecordType::SOA && at_name => found.zone_top = true,
+                RData::TXT(t) if kind == RecordType::TXT && at_name => {
+                    let joined: Vec<u8> =
+                        t.txt_data.iter().flat_map(|s| s.iter().copied()).collect();
+                    found.txt.push(bounded(&String::from_utf8_lossy(&joined)));
+                }
+                _ => {}
+            }
+        }
+    }
+    found.addresses.sort();
+    found.addresses.dedup();
+    for list in [&mut found.cname, &mut found.txt] {
+        list.truncate(MOST_RECORDS);
+    }
+    found.addresses.truncate(MOST_RECORDS);
+    found
+}
+
+/// `text` held to [`LONGEST`] characters, control characters shown as `?`.
+pub fn bounded(text: &str) -> String {
+    let mut kept: String = text
+        .chars()
+        .take(LONGEST)
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect();
+    if text.chars().count() > LONGEST {
+        kept.push('…');
+    }
+    kept
+}
+
+// ---- the proof ---------------------------------------------------------------------------
+
+/// The secret every proof is made from: 32 random bytes in the console's own folder, made the
+/// first time and read after, so a proof is the same after a restart.
+pub struct Proofs {
+    key: [u8; 32],
+}
+
+impl Proofs {
+    /// The key in `dir`, made there when it is missing. Only the console's user may read it.
+    pub fn open(dir: &Path) -> Result<Proofs, String> {
+        let path = dir.join("proof-key");
+        let mut key = [0u8; 32];
+        match fs::File::open(&path) {
+            Ok(mut file) => {
+                file.read_exact(&mut key)
+                    .map_err(|e| format!("{}: {e}", path.display()))?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                getrandom::fill(&mut key).map_err(|e| format!("no randomness: {e}"))?;
+                let mut options = OpenOptions::new();
+                options.write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    options.mode(0o600);
+                }
+                let mut file = options
+                    .open(&path)
+                    .map_err(|e| format!("{}: {e}", path.display()))?;
+                file.write_all(&key)
+                    .and_then(|()| file.sync_all())
+                    .map_err(|e| format!("{}: {e}", path.display()))?;
+            }
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        }
+        Ok(Proofs { key })
+    }
+
+    /// The value that proves `person` controls `host`: 128 bits, made for the two of them.
+    pub fn value(&self, host: &str, person: &str) -> String {
+        let mut mac = Hmac::<Sha256>::new_from_slice(&self.key).expect("any key length");
+        for part in [host.as_bytes(), person.as_bytes()] {
+            mac.update(&(part.len() as u64).to_be_bytes());
+            mac.update(part);
+        }
+        let sum = mac.finalize().into_bytes();
+        let hex: String = sum[..16].iter().map(|b| format!("{b:02x}")).collect();
+        format!("{PROOF_PREFIX}{hex}")
+    }
+}
+
+// ---- how often --------------------------------------------------------------------------
+
+/// How many setup checks each caller and each domain asked for in the last minute: counts and
+/// times only, forgotten after a minute.
+#[derive(Default)]
+pub struct Limits {
+    asked: Mutex<HashMap<String, VecDeque<Instant>>>,
+}
+
+impl Limits {
+    /// `Ok` and counted, or the seconds to wait before asking again.
+    pub fn take(&self, person: &str, host: &str) -> Result<(), u64> {
+        let now = Instant::now();
+        let mut asked = self.asked.lock().unwrap_or_else(|e| e.into_inner());
+        asked.retain(|_, times| {
+            while times
+                .front()
+                .is_some_and(|t| now.duration_since(*t) >= WINDOW)
+            {
+                times.pop_front();
+            }
+            !times.is_empty()
+        });
+        let keys = [
+            (format!("p\0{person}"), PER_PERSON),
+            (format!("d\0{host}"), PER_DOMAIN),
+        ];
+        let mut wait = 0;
+        for (key, most) in &keys {
+            if let Some(times) = asked.get(key).filter(|t| t.len() >= *most) {
+                let first = times.front().copied().unwrap_or(now);
+                let left = WINDOW.saturating_sub(now.duration_since(first));
+                wait = wait.max(left.as_secs() + 1);
+            }
+        }
+        if wait > 0 {
+            return Err(wait);
+        }
+        for (key, _) in keys {
+            asked.entry(key).or_default().push_back(now);
+        }
+        Ok(())
+    }
+}
+
+// ---- answers used again -----------------------------------------------------------------
+
+/// The answers of the last few seconds, by name: no caller is kept with them.
+#[derive(Default)]
+pub struct Recent {
+    kept: Mutex<HashMap<(String, Ask), (Instant, Records)>>,
+}
+
+impl Recent {
+    /// The answer for `name` asked in the last [`FRESH`] seconds, if there is one.
+    pub fn get(&self, name: &str, ask: Ask) -> Option<Records> {
+        let now = Instant::now();
+        let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
+        kept.retain(|_, (at, _)| now.duration_since(*at) < FRESH);
+        kept.get(&(name.to_string(), ask)).map(|(_, r)| r.clone())
+    }
+
+    /// Keep `found` for `name`.
+    pub fn put(&self, name: &str, ask: Ask, found: &Records) {
+        let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
+        kept.insert((name.to_string(), ask), (Instant::now(), found.clone()));
+    }
+}

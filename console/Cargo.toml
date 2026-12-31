@@ -30,6 +30,15 @@ ikigai-quic = "0.8.1"
 # takes the same flock, so it stays until it is worth a change of its own.
 rustix = { version = "1", features = ["fs"] }
 serde = { version = "1", features = ["derive"] }
+# DNS: a domain's CNAME, addresses, zone top and the TXT record that proves control. No TLS and
+# no DNSSEC features, so it brings no crypto of its own; `system-config` reads the machine's own
+# name servers. Compared with the others in the pull request of ledger #5419.
+hickory-resolver = { version = "0.26", default-features = false, features = ["system-config", "tokio"] }
+# The proof: a random key made once, and a keyed hash of it for each domain and person.
+getrandom = "0.3"
+hmac = "0.12"
+sha2 = "0.10"
+futures = "0.3"
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time"] }
 
@@ -37,4 +46,3 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time"]
 # The client side of the QUIC door, in its tests.
 ikigai-resolve = "0.8.1"
 ikigai-conformance = "0.16.0"
-futures = "0.3"

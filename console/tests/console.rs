@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use ikigai_core::{ArgRef, Capability, Error, Iri, Kernel, ListenSpec, Request, Verb};
 use ikigai_name::registry::Registry;
+use ikigai_name_console::dns::Records;
 use ikigai_name_console::store::{Answer, Proposal, Resolved, Store};
 use ikigai_name_console::{data, door, kernel, look::Look};
 use serde_json::{json, Value};
@@ -31,12 +32,16 @@ fn dir() -> Dir {
 }
 
 fn lookup() -> data::Lookup {
-    Arc::new(|host| {
+    Arc::new(|host, _| {
         Box::pin(async move {
-            // The resolver and HOST share an address; nothing else has one.
-            match host.as_str() {
-                "resolver.example" | HOST => vec!["192.0.2.7".parse().unwrap()],
-                _ => Vec::new(),
+            // The resolver and HOST share an address; nothing else has one, and nothing holds
+            // a TXT record.
+            Records {
+                addresses: match host.as_str() {
+                    "resolver.example" | HOST => vec!["192.0.2.7".parse().unwrap()],
+                    _ => Vec::new(),
+                },
+                ..Records::default()
             }
         })
     })
@@ -830,7 +835,10 @@ async fn setup_says_what_is_missing() {
     )
     .await
     .unwrap();
-    assert_eq!(set["ok"], true);
+    // Pointed and live, and still not set up: nothing proves the domain is the caller's.
+    assert_eq!(set["points"]["ok"], true);
+    assert_eq!(set["proof"]["says"], "missing");
+    assert_eq!(set["ok"], false);
     let set = ask(
         &kernel,
         &owner(OTHER),
@@ -842,6 +850,58 @@ async fn setup_says_what_is_missing() {
     .unwrap();
     assert_eq!(set["address"]["ok"], false);
     assert_eq!(set["record"]["value"], "resolver.example.");
+}
+
+#[tokio::test]
+async fn a_domain_the_caller_may_not_read_asks_dns_nothing_and_is_not_found() {
+    let dir = dir();
+    let store = Arc::new(Store::open(&dir.0).unwrap());
+    for host in [HOST, OTHER] {
+        store.put_domain(host, None, AT, "test").unwrap();
+    }
+    let asked = Arc::new(AtomicU32::new(0));
+    let counted = asked.clone();
+    let lookup: data::Lookup = Arc::new(move |_, _| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Records::default() })
+    });
+    let kernel = kernel(store, Look::default(), "resolver.example".into(), lookup);
+    let theirs = ask(
+        &kernel,
+        &owner(HOST),
+        Verb::Source,
+        &domain(OTHER, ":setup"),
+        &[],
+    )
+    .await;
+    let nobodys = ask(
+        &kernel,
+        &owner(HOST),
+        Verb::Source,
+        &domain("nobody.example", ":setup"),
+        &[],
+    )
+    .await;
+    let said = |r: &Result<Value, Error>| match r {
+        Err(Error::NotFound(m)) => m.replace(OTHER, "X").replace("nobody.example", "X"),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(said(&theirs), said(&nobodys));
+    assert_eq!(asked.load(Ordering::SeqCst), 0, "no DNS question was asked");
+    ask(
+        &kernel,
+        &owner(HOST),
+        Verb::Source,
+        &domain(HOST, ":setup"),
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        asked.load(Ordering::SeqCst),
+        3,
+        "its own domain asks three names"
+    );
 }
 
 // ---- over the door ----------------------------------------------------------------------

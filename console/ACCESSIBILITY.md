@@ -15,6 +15,10 @@ report a barrier. It is not a conformance claim.
 
 - **Pages**: domains, one domain, one name, a trial, trying a name, the history, one change, the
   setup, and the error page.
+- **The setup page** says three steps in a table, each in words: done, missing, wrong (with what
+  DNS holds, as text), not known yet (with why), or not checked because DNS was asked too often
+  (with the seconds to wait). The records to add are a table of type, name and value, plain text
+  to select and copy. Nothing on it is said by color alone.
 - **Refusals**: a form refused at its trial comes back filled in, with the reason at the field and
   above the form.
 - **Terminal text**: the start line, the usage, and why it did not start. With `--quic`, a second
@@ -43,6 +47,9 @@ report a barrier. It is not a conformance claim.
 | An open page shows another writer's change | Pass | the same run; `tests/console.rs` |
 | Palettes meet the contrast floor | Pass | ikigai-ui's palette check at the start; `tests/console.rs` |
 | Typed text is never read as markup | Pass | `tests/console.rs` |
+| A DNS answer is never read as markup, and a long one is cut | Pass | `tests/dns.rs`, `a_wrong_record_says_what_was_found_escaped_and_bounded` |
+| The setup page says each state in words | Pass | `tests/dns.rs`: missing, wrong, not known yet, set up, and asked too often |
+| axe-core on the new setup page | Blocked | the Playwright run in `tests/browser/` was not run for this change |
 | Keyboard only, every task | Blocked | no person has done it yet |
 | VoiceOver, NVDA, Orca | Blocked | no person has used a screen reader on it yet |
 | 200% text and 400% zoom | Blocked | no person has done it yet |

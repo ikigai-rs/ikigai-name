@@ -2,6 +2,26 @@
 
 ## Unreleased (0.11.0)
 
+- **The console proves a domain is yours and reads its DNS records** (ledger #5419). A domain's
+  setup gives a TXT record at `_ikigai-name.{host}` whose value is made for that domain and the
+  person the door names (the operator at this machine, or a client over QUIC): 128 bits, made
+  from a random key kept in `DIR/console/proof-key` (never in the resolver's folder), the same
+  after a restart. Setup now reads the domain's CNAME, its addresses, whether it is the top of a
+  zone (where a CNAME cannot be, so an address record is accepted) and the TXT records at the
+  proof's name, and says which record is missing or wrong and what DNS holds. `setup` answers
+  `proof` and `points`, each with `says` (`ok`, `missing`, `wrong` or `unknown`), and `ok` needs
+  the proof too. DNS is asked through `hickory-resolver` 0.26 with no TLS or DNSSEC features: the
+  machine's own name servers, or the ones `--dns ADDR` names; never one a caller names. Each
+  question has a 3-second deadline; a person may have DNS asked 30 times a minute and a domain 20,
+  and past that setup answers `asked: false` and `retry_after` in seconds; answers are used again
+  for 2 seconds, since a page is drawn from the resource more than once. An answer is data: at
+  most 16 records of a kind, 300 characters each, control characters replaced, escaped on the
+  page. A caller who may not read a domain gets the 404 of a domain nobody added, and DNS is not
+  asked. Nothing is kept about who asked: counts live in memory for a minute.
+  **Changed:** a domain whose CNAME or addresses were right is no longer `ok` until its TXT
+  record is there; `ikigai_name_console::data::Lookup` takes a name and what to ask and answers
+  `dns::Records`; `system_lookup` takes the name servers and can fail.
+
 - **Rust 1.89 is the minimum** (was 1.88), for `ikigai-name` and the console both: the
   console's QUIC door takes `ikigai-quic`, which brings in `ikigai-resolve`, and that declares
   1.89. The workspace is checked as one, so the crate's promise rises with it.

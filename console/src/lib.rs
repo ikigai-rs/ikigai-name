@@ -21,6 +21,7 @@
 //! `?description` on any of them answers its OpenAPI description.
 
 pub mod data;
+pub mod dns;
 pub mod door;
 pub mod look;
 pub mod page;
@@ -34,7 +35,7 @@ use std::sync::Arc;
 use ikigai_core::{Fallback, Kernel, Space};
 
 /// The kernel over `store`, looking like `look`. `resolver` is the host whose address a domain
-/// must share, and `lookup` asks DNS.
+/// must share, and `lookup` asks DNS: see [`dns`].
 pub fn kernel(
     store: Arc<store::Store>,
     look: look::Look,
@@ -51,15 +52,7 @@ pub fn kernel(
     )
 }
 
-/// The system's own DNS lookup.
-pub fn system_lookup() -> data::Lookup {
-    Arc::new(|host| {
-        Box::pin(async move {
-            let asked = tokio::net::lookup_host((host, 443));
-            match tokio::time::timeout(std::time::Duration::from_secs(5), asked).await {
-                Ok(Ok(found)) => found.map(|a| a.ip()).collect(),
-                _ => Vec::new(),
-            }
-        })
-    })
+/// DNS through the machine's own name servers, or `servers` when the operator names them.
+pub fn system_lookup(servers: &[std::net::SocketAddr]) -> Result<data::Lookup, String> {
+    dns::resolver(servers)
 }

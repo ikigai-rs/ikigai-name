@@ -91,7 +91,7 @@ fn the_resources_conform() {
         store,
         Look::default(),
         "resolver.example".into(),
-        Arc::new(|_| Box::pin(async { Vec::new() })),
+        Arc::new(|_, _| Box::pin(async { Default::default() })),
     );
     let report = suite().run_blocking(&kernel);
     std::fs::remove_dir_all(&at).unwrap();
