@@ -3382,3 +3382,84 @@ async fn only_the_owner_can_export_and_the_archive_omits_counts_and_visitors() {
         .to_string()
         .contains("seen/id.2026-12.json"));
 }
+
+#[tokio::test]
+async fn an_export_is_repeatable_relative_and_has_each_regular_file_once() {
+    let dir = dir();
+    let (_, kernel, table) = with_documents(&dir);
+    let first = archive(&kernel).await.unwrap();
+    // Change only the file's metadata.
+    std::fs::File::open(&table)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH)
+        .unwrap();
+    assert_eq!(archive(&kernel).await.unwrap(), first);
+    let mut tar = tar::Archive::new(first.as_slice());
+    let paths: Vec<_> = tar
+        .entries()
+        .unwrap()
+        .map(|item| {
+            let entry = item.unwrap();
+            assert!(entry.header().entry_type().is_file());
+            assert!(entry.link_name().unwrap().is_none());
+            assert_eq!(entry.header().mtime().unwrap(), 0);
+            assert_eq!(entry.header().mode().unwrap(), 0o600);
+            entry.path().unwrap().to_str().unwrap().to_owned()
+        })
+        .collect();
+    assert_eq!(
+        paths,
+        [
+            format!("console/{HOST}/change.jsonl"),
+            format!("console/{HOST}/domain.json"),
+            format!("domain/{HOST}/docs/café.ttl"),
+            format!("domain/{HOST}/id.names.json"),
+            format!("domain/{HOST}/registry.json"),
+        ]
+    );
+    std::fs::write(table.parent().unwrap().join("docs/café.ttl"), "# edited").unwrap();
+    assert_ne!(archive(&kernel).await.unwrap(), first);
+}
+
+#[tokio::test]
+async fn an_export_refuses_links_and_unsafe_paths() {
+    use std::os::unix::fs::symlink;
+    let dir = dir();
+    let (store, kernel, table) = with_documents(&dir);
+    let site = table.parent().unwrap();
+    let mut registry = store.registry(HOST).unwrap();
+    let outside = dir.0.join("outside");
+    std::fs::rename(site.join("docs"), &outside).unwrap();
+    symlink(&outside, site.join("docs")).unwrap();
+    assert!(archive(&kernel)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("document"));
+    std::fs::remove_file(site.join("docs")).unwrap();
+    std::fs::rename(&outside, site.join("docs")).unwrap();
+    std::fs::rename(&table, &outside).unwrap();
+    for link in [symlink::<&PathBuf, &PathBuf>, std::fs::hard_link] {
+        link(&outside, &table).unwrap();
+        assert!(archive(&kernel)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("table"));
+        std::fs::remove_file(&table).unwrap();
+    }
+    for bad in [
+        "urn:file:../../outside",
+        "urn:file:/outside",
+        "urn:file:a/%2E%2E/outside",
+        "urn:file:a%5Cb",
+    ] {
+        registry["namespaces"][0]["table"] = json!(bad);
+        std::fs::write(site.join("registry.json"), registry.to_string()).unwrap();
+        assert!(archive(&kernel)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains(bad));
+    }
+}
