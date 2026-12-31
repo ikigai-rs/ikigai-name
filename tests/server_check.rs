@@ -1,4 +1,8 @@
 //! Offline validation through the real binary, without a free listening port.
+
+#[path = "support/bounded.rs"]
+mod bounded;
+
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::{Command, Output};
@@ -24,14 +28,14 @@ impl Root {
     fn check(&self, flags: &[&str]) -> Output {
         // Success even with this address occupied proves check never binds it.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        Command::new(env!("CARGO_BIN_EXE_ikigai-name-server"))
-            .args(["--check", "--root"])
-            .arg(&self.0)
-            .arg("--listen")
-            .arg(listener.local_addr().unwrap().to_string())
-            .args(flags)
-            .output()
-            .unwrap()
+        bounded::output(
+            Command::new(env!("CARGO_BIN_EXE_ikigai-name-server"))
+                .args(["--check", "--root"])
+                .arg(&self.0)
+                .arg("--listen")
+                .arg(listener.local_addr().unwrap().to_string())
+                .args(flags),
+        )
     }
 }
 impl Drop for Root {

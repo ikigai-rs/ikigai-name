@@ -2,6 +2,13 @@
 
 ## Unreleased (0.11.0)
 
+- **The server's start line names the address it bound** (ledger #5524). The server binds its
+  listener before it prints `ikigai-name-server: ADDR → …`, and ADDR is the address bound, so
+  with `--listen 127.0.0.1:0` the line names the port the system picked; `certificate permission
+  on ADDR/certificate` names the bound `--ask-listen` address the same way. The line now means
+  the server listens. The server tests bind port 0 this way and read the line, so no test
+  releases a port that another process can take first, and every test that waits for the server
+  or another program has a 60-second deadline and fails with what it printed.
 - **The console proves a domain is yours and reads its DNS records** (ledger #5419). A domain's
   setup gives a TXT record at `_ikigai-name.{host}` whose value is made for that domain and the
   person the door names (the operator at this machine, or a client over QUIC): 128 bits, made

@@ -1,13 +1,15 @@
 //! A domain added, suspended and restored while the server runs, and the certificate
 //! permission a TLS proxy asks, through the real binary (ledger #5413).
 
-use std::collections::BTreeSet;
+#[path = "support/ready.rs"]
+mod ready;
+use ready::Printed;
+
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 const OLD: &str = "iriref.org";
@@ -79,74 +81,51 @@ fn one_live() -> Scratch {
     root
 }
 
+fn server_command(root: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ikigai-name-server"));
+    command.arg("--root").arg(root).args(args);
+    command
+}
+
 struct Server {
     child: Child,
     addr: SocketAddr,
-}
-
-fn unique_addr() -> SocketAddr {
-    static GIVEN: Mutex<BTreeSet<SocketAddr>> = Mutex::new(BTreeSet::new());
-    loop {
-        let addr = TcpListener::bind("127.0.0.1:0")
-            .and_then(|l| l.local_addr())
-            .expect("an ephemeral port");
-        if GIVEN.lock().expect("the port list").insert(addr) {
-            return addr;
-        }
-    }
-}
-
-/// Whether an HTTP server answers at `addr`. A connection alone proves nothing:
-/// these tests open many short connections, so the port just released can be in
-/// use as some client's local port, which also makes a server fail to bind it.
-fn answers_http(addr: SocketAddr) -> bool {
-    let Ok(mut stream) = TcpStream::connect(addr) else {
-        return false;
-    };
-    let probe = "OPTIONS /-/style HTTP/1.1\r\nHost: probe.example\r\nConnection: close\r\n\r\n";
-    let timeout = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let mut answer = [0u8; 9];
-    timeout.is_ok()
-        && stream.write_all(probe.as_bytes()).is_ok()
-        && stream.read_exact(&mut answer).is_ok()
-        && answer == *b"HTTP/1.1 "
+    /// Where the certificate permission answers, if `--ask-listen` was given.
+    ask: Option<SocketAddr>,
+    printed: Printed,
 }
 
 impl Server {
-    /// A server over `root`, on a fresh port each time one could not be bound.
+    /// A server over `root` on a port the system picks: it binds `127.0.0.1:0`
+    /// itself and names the port in the line it prints once it listens, so no
+    /// other process can take the port between a test choosing it and the server
+    /// binding it.
     fn start(root: &Path, args: &[&str]) -> Server {
-        for _ in 0..8 {
-            if let Some(server) = Server::try_start(root, args) {
-                return server;
-            }
-        }
-        panic!("ikigai-name-server never started: {args:?}");
+        Server::from(ready::listening(&mut server_command(root, args), None))
     }
 
-    /// `None` if the server exited before it answered, which is a port it could
-    /// not bind: a server refusing its configuration is tested on its own, below.
-    fn try_start(root: &Path, args: &[&str]) -> Option<Server> {
-        let addr = unique_addr();
-        let child = Command::new(env!("CARGO_BIN_EXE_ikigai-name-server"))
-            .arg("--listen")
-            .arg(addr.to_string())
-            .arg("--root")
-            .arg(root)
-            .args(args)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn ikigai-name-server");
-        let mut server = Server { child, addr };
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while !answers_http(server.addr) {
-            if server.child.try_wait().expect("poll the server").is_some() {
-                return None;
-            }
-            assert!(Instant::now() < deadline, "server never listened");
-            std::thread::sleep(Duration::from_millis(25));
+    /// The server once it says it listens, or what it printed if it exited first.
+    /// A server that does neither within [`ready::START`] is stopped and fails the test.
+    fn start_or_exit(root: &Path, args: &[&str]) -> Result<Server, String> {
+        ready::start(&mut server_command(root, args), None).map(Server::from)
+    }
+
+    fn from(ready: ready::Ready) -> Server {
+        Server {
+            child: ready.child,
+            addr: ready.addr,
+            ask: ready.ask,
+            printed: ready.printed,
         }
-        Some(server)
+    }
+
+    /// How many lines the server has printed that hold `text`.
+    fn says(&self, text: &str) -> usize {
+        self.printed
+            .text()
+            .lines()
+            .filter(|line| line.contains(text))
+            .count()
     }
 
     /// One request, written exactly as given.
@@ -173,6 +152,35 @@ impl Server {
 
     fn get(&self, host: &str, target: &str) -> Response {
         self.get_with(host, target, &[])
+    }
+}
+
+/// Run a server that must refuse to start, and what it printed. A server that
+/// starts, or takes longer than [`START`] to exit, fails the test with what it printed
+/// rather than waiting on it.
+fn refused(root: &Path, args: &[&str]) -> Output {
+    let (mut child, printed) = ready::spawn(&mut server_command(root, args), None);
+    let deadline = Instant::now() + ready::START;
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("poll the server") {
+            break status;
+        }
+        if printed.line_with(" → ", Instant::now()).is_some() || Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!(
+                "ikigai-name-server {args:?} started, or did not exit, where a refusal was expected; it printed:\n{}",
+                printed.text()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    // The stream ends once the process has exited; wait for the last of it.
+    printed.ended(Instant::now() + Duration::from_secs(5));
+    Output {
+        status,
+        stdout: Vec::new(),
+        stderr: printed.text().into_bytes(),
     }
 }
 
@@ -206,21 +214,12 @@ impl Response {
 
 /// The server over `root` with `--domains`, and its permission listener's address.
 fn with_domains(root: &Path, more: &[&str]) -> (Server, SocketAddr) {
-    // A fresh permission port for each attempt: a released port can be any client's.
-    let (server, ask) = (0..8)
-        .find_map(|_| {
-            let ask = unique_addr();
-            let ask_text = ask.to_string();
-            let mut args = vec![
-                "--domains",
-                "domains.json",
-                "--ask-listen",
-                ask_text.as_str(),
-            ];
-            args.extend_from_slice(more);
-            Server::try_start(root, &args).map(|server| (server, ask))
-        })
-        .expect("ikigai-name-server never started with --domains");
+    let mut args = vec!["--domains", "domains.json", "--ask-listen", "127.0.0.1:0"];
+    args.extend_from_slice(more);
+    let server = Server::start(root, &args);
+    let ask = server
+        .ask
+        .expect("the permission's address in the ready line");
     // The first read of the set is immediate; wait for it to be served.
     wait_for(
         || server.get(OLD, "/resmud/core").status == 200,
@@ -478,16 +477,7 @@ fn the_public_listener_never_answers_the_permission() {
 #[test]
 fn the_permission_listens_on_loopback_only_and_needs_a_domain_set() {
     let root = one_live();
-    let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_ikigai-name-server"))
-            .arg("--listen")
-            .arg("127.0.0.1:0")
-            .arg("--root")
-            .arg(&*root)
-            .args(args)
-            .output()
-            .expect("run ikigai-name-server")
-    };
+    let run = |args: &[&str]| refused(&root, args);
     let cases: [(&[&str], &str); 4] = [
         (
             &["--domains", "domains.json", "--ask-listen", "0.0.0.0:0"],
@@ -584,12 +574,16 @@ fn a_domain_whose_directory_holds_the_domain_set_is_refused() {
         std::fs::write(root.join("sets/domains.json"), domains).expect("set");
     };
     write(r#"{"domains":[{"host":"iriref.org","state":"live","since":"2026-12-29"}]}"#);
-    let ask_at = unique_addr();
-    let ask_text = ask_at.to_string();
     let server = Server::start(
         &root,
-        &["--domains", "sets/domains.json", "--ask-listen", &ask_text],
+        &[
+            "--domains",
+            "sets/domains.json",
+            "--ask-listen",
+            "127.0.0.1:0",
+        ],
     );
+    let ask_at = server.ask.expect("the permission's address");
     wait_for(|| server.get(OLD, "/resmud/core").status == 200, "OLD");
     write(
         r#"{"domains":[{"host":"iriref.org","state":"live","since":"2026-12-29"},
@@ -640,16 +634,10 @@ fn a_redirect_does_not_depend_on_another_tenant() {
 
 /// `with_domains`, waiting for OLD to answer anything but 421.
 fn with_domains_waiting(root: &Path, more: &[&str]) -> (Server, SocketAddr) {
-    let ask_at = unique_addr();
-    let ask_text = ask_at.to_string();
-    let mut args = vec![
-        "--domains",
-        "domains.json",
-        "--ask-listen",
-        ask_text.as_str(),
-    ];
+    let mut args = vec!["--domains", "domains.json", "--ask-listen", "127.0.0.1:0"];
     args.extend_from_slice(more);
     let server = Server::start(root, &args);
+    let ask_at = server.ask.expect("the permission's address");
     wait_for(|| ask(ask_at, OLD).status == 200, "OLD live");
     (server, ask_at)
 }
@@ -707,79 +695,35 @@ fn a_domain_set_path_that_starts_is_read() {
         } else {
             name.to_string()
         };
-        match Server::try_start(&root, &["--domains", &path]) {
-            Some(server) => wait_for(
+        // One run decides: a server that starts serves the set, one that exits says
+        // how to name it.
+        match Server::start_or_exit(&root, &["--domains", &path]) {
+            Ok(server) => wait_for(
                 || server.get(OLD, "/resmud/core").status == 200,
                 &format!("OLD served with --domains {path:?}"),
             ),
-            None => {
-                let out = Command::new(env!("CARGO_BIN_EXE_ikigai-name-server"))
-                    .arg("--listen")
-                    .arg("127.0.0.1:0")
-                    .arg("--root")
-                    .arg(&*root)
-                    .args(["--domains", &path])
-                    .output()
-                    .expect("run");
-                let stderr = String::from_utf8_lossy(&out.stderr);
-                assert!(stderr.contains("write --domains"), "{path:?}: {stderr}");
-            }
+            Err(printed) => assert!(printed.contains("write --domains"), "{path:?}: {printed}"),
         }
     }
-}
-
-/// The server over `root`, its messages kept in `root`'s sibling log, read by [`says`].
-fn logged(root: &Path, args: &[&str]) -> (Server, PathBuf) {
-    let log = root.join("server.log");
-    for _ in 0..8 {
-        let addr = unique_addr();
-        let child = Command::new(env!("CARGO_BIN_EXE_ikigai-name-server"))
-            .arg("--listen")
-            .arg(addr.to_string())
-            .arg("--root")
-            .arg(root)
-            .args(args)
-            .stdout(Stdio::null())
-            .stderr(std::fs::File::create(&log).expect("log"))
-            .spawn()
-            .expect("spawn ikigai-name-server");
-        let mut server = Server { child, addr };
-        let deadline = Instant::now() + Duration::from_secs(20);
-        // A port it could not bind makes it exit: try another.
-        while server.child.try_wait().expect("poll the server").is_none() {
-            if answers_http(addr) {
-                return (server, log);
-            }
-            assert!(Instant::now() < deadline, "server never listened");
-            std::thread::sleep(Duration::from_millis(25));
-        }
-    }
-    panic!("ikigai-name-server never started: {args:?}");
-}
-
-/// How many lines of the log hold `text`.
-fn says(log: &Path, text: &str) -> usize {
-    std::fs::read_to_string(log)
-        .expect("the log")
-        .lines()
-        .filter(|line| line.contains(text))
-        .count()
 }
 
 #[test]
 fn a_restart_with_a_broken_set_serves_the_tenants_and_says_so_once() {
     let root = one_live();
     std::fs::write(root.join("domains.json"), "{").expect("a broken set");
-    let (server, log) = logged(&root, &["--tenant", NEW, "--domains", "domains.json"]);
+    let server = Server::start(&root, &["--tenant", NEW, "--domains", "domains.json"]);
     wait_for(
-        || says(&log, "none was accepted since this server started") > 0,
+        || server.says("none was accepted since this server started") > 0,
         "the refusal",
     );
     assert_eq!(server.get(NEW, "/resmud/core").status, 200);
     assert_eq!(server.get(OLD, "/resmud/core").status, 421);
     // Two more reads of the same broken set add no line.
     std::thread::sleep(Duration::from_secs(5));
-    assert_eq!(says(&log, "none was accepted since this server started"), 1);
+    assert_eq!(
+        server.says("none was accepted since this server started"),
+        1
+    );
     set_domains(&root, &[(OLD, "live")]);
     wait_for(|| server.get(OLD, "/resmud/core").status == 200, "OLD");
 }
@@ -787,14 +731,14 @@ fn a_restart_with_a_broken_set_serves_the_tenants_and_says_so_once() {
 #[test]
 fn a_host_given_both_ways_is_served_by_the_tenant_flag_and_said_once() {
     let root = one_live();
-    let (server, log) = logged(&root, &["--tenant", OLD, "--domains", "domains.json"]);
+    let server = Server::start(&root, &["--tenant", OLD, "--domains", "domains.json"]);
     let line = "domain iriref.org is served by --tenant";
-    wait_for(|| says(&log, line) > 0, "the line");
+    wait_for(|| server.says(line) > 0, "the line");
     // Leaving the set changes nothing for a --tenant host.
     set_domains(&root, &[(OLD, "suspended")]);
     std::thread::sleep(Duration::from_secs(5));
     assert_eq!(server.get(OLD, "/resmud/core").status, 200);
-    assert_eq!(says(&log, line), 1);
+    assert_eq!(server.says(line), 1);
 }
 
 #[test]

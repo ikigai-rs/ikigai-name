@@ -24,12 +24,15 @@
 //! - **Every URL the documentation page names is served** (ledger #2737): its
 //!   script, its stylesheet, each term's link and htmx fetch, and its theme form.
 
+#[path = "support/ready.rs"]
+mod ready;
+
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const VOCAB: &str = "@prefix rm: <https://iriref.org/resmud/core#> .\n\
                      @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n\
@@ -68,22 +71,6 @@ fn scratch_root() -> PathBuf {
     ))
 }
 
-/// Whether an HTTP server answers at `addr`. A connection alone proves nothing: the
-/// port just released stays open in any child another test has forked but not yet
-/// exec'd, which accepts the connection and then closes it, before this server listens.
-fn answers_http(addr: SocketAddr) -> bool {
-    let Ok(mut stream) = TcpStream::connect(addr) else {
-        return false;
-    };
-    let probe = "OPTIONS /-/style HTTP/1.1\r\nHost: probe.example\r\nConnection: close\r\n\r\n";
-    let timeout = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let mut answer = [0u8; 9];
-    timeout.is_ok()
-        && stream.write_all(probe.as_bytes()).is_ok()
-        && stream.read_exact(&mut answer).is_ok()
-        && answer == *b"HTTP/1.1 "
-}
-
 /// A running server over a scratch root, killed and cleaned up on drop.
 struct Server {
     child: Child,
@@ -103,39 +90,16 @@ impl Server {
         .expect("terms");
         std::fs::write(root.join("registry.json"), REGISTRY).expect("registry");
 
-        // An ephemeral port, released for the server to take. Another process
-        // could take it in between; the server would then fail to bind and
-        // exit, which the check after the readiness wait reports.
-        let addr = TcpListener::bind("127.0.0.1:0")
-            .and_then(|l| l.local_addr())
-            .expect("an ephemeral port");
-
-        let child = Command::new(env!("CARGO_BIN_EXE_ikigai-name-server"))
-            .arg("--listen")
-            .arg(addr.to_string())
-            .arg("--root")
-            .arg(&root)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn ikigai-name-server");
-        let mut server = Server { child, addr, root };
-
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while !answers_http(server.addr) {
-            if let Some(status) = server.child.try_wait().expect("poll the server") {
-                panic!("ikigai-name-server exited before listening: {status}");
-            }
-            assert!(Instant::now() < deadline, "server never listened");
-            std::thread::sleep(Duration::from_millis(25));
+        // A port the server picks itself, read from the line it prints once it
+        // listens: none is released here for another process to take first.
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ikigai-name-server"));
+        command.arg("--root").arg(&root);
+        let ready = ready::listening(&mut command, None);
+        Server {
+            child: ready.child,
+            addr: ready.addr,
+            root,
         }
-        if let Some(status) = server.child.try_wait().expect("poll the server") {
-            panic!(
-                "ikigai-name-server exited (port {} taken?): {status}",
-                server.addr
-            );
-        }
-        server
     }
 
     /// One `GET`, `Connection: close`, read to EOF.

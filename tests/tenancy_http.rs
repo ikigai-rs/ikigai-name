@@ -4,14 +4,17 @@
 //! each a different set of hosted identifiers, not three names for one. Every
 //! test here speaks raw HTTP so it can write the `Host` header it means.
 
-use std::collections::BTreeSet;
+#[path = "support/bounded.rs"]
+mod bounded;
+#[path = "support/ready.rs"]
+mod ready;
+
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const IRIREF: &str = "iriref.org";
 const URNID: &str = "urnid.org";
@@ -89,71 +92,17 @@ struct Server {
     addr: SocketAddr,
 }
 
-/// An ephemeral port no other server in this process was given, so a test can
-/// never reach another test's server and lose it when that test ends.
-fn unique_addr() -> SocketAddr {
-    static GIVEN: Mutex<BTreeSet<SocketAddr>> = Mutex::new(BTreeSet::new());
-    loop {
-        let addr = TcpListener::bind("127.0.0.1:0")
-            .and_then(|l| l.local_addr())
-            .expect("an ephemeral port");
-        if GIVEN.lock().expect("the port list").insert(addr) {
-            return addr;
-        }
-    }
-}
-
-/// Whether an HTTP server answers at `addr`. A connection alone proves nothing:
-/// these tests open many short connections, so the port just released can be in
-/// use as some client's local port, which also makes a server fail to bind it.
-fn answers_http(addr: SocketAddr) -> bool {
-    let Ok(mut stream) = TcpStream::connect(addr) else {
-        return false;
-    };
-    let probe = "OPTIONS /-/style HTTP/1.1\r\nHost: probe.example\r\nConnection: close\r\n\r\n";
-    let timeout = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let mut answer = [0u8; 9];
-    timeout.is_ok()
-        && stream.write_all(probe.as_bytes()).is_ok()
-        && stream.read_exact(&mut answer).is_ok()
-        && answer == *b"HTTP/1.1 "
-}
-
 impl Server {
-    /// A server over `root`, on a fresh port each time one could not be bound.
+    /// A server over `root` on a port it picks itself, read from the line it prints
+    /// once it listens: no port is released for another process to take first.
     fn start(root: &Path, args: &[&str]) -> Server {
-        for _ in 0..8 {
-            if let Some(server) = Server::try_start(root, args) {
-                return server;
-            }
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ikigai-name-server"));
+        command.arg("--root").arg(root).args(args);
+        let ready = ready::listening(&mut command, None);
+        Server {
+            child: ready.child,
+            addr: ready.addr,
         }
-        panic!("ikigai-name-server never started: {args:?}");
-    }
-
-    /// `None` if the server exited before it answered, which is a port it could
-    /// not bind: a server refusing its configuration is tested on its own, below.
-    fn try_start(root: &Path, args: &[&str]) -> Option<Server> {
-        let addr = unique_addr();
-        let child = Command::new(env!("CARGO_BIN_EXE_ikigai-name-server"))
-            .arg("--listen")
-            .arg(addr.to_string())
-            .arg("--root")
-            .arg(root)
-            .args(args)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn ikigai-name-server");
-        let mut server = Server { child, addr };
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while !answers_http(server.addr) {
-            if server.child.try_wait().expect("poll the server").is_some() {
-                return None;
-            }
-            assert!(Instant::now() < deadline, "server never listened");
-            std::thread::sleep(Duration::from_millis(25));
-        }
-        Some(server)
     }
 
     /// The standard tenants' server over `root`.
@@ -700,14 +649,14 @@ fn a_bad_tenant_configuration_stops_the_server() {
         "share files",
     ));
     for (args, says) in cases {
-        let out = Command::new(env!("CARGO_BIN_EXE_ikigai-name-server"))
-            .arg("--listen")
-            .arg("127.0.0.1:0")
-            .arg("--root")
-            .arg(&*root)
-            .args(&args)
-            .output()
-            .expect("run ikigai-name-server");
+        let out = bounded::output(
+            Command::new(env!("CARGO_BIN_EXE_ikigai-name-server"))
+                .arg("--listen")
+                .arg("127.0.0.1:0")
+                .arg("--root")
+                .arg(&*root)
+                .args(&args),
+        );
         assert_eq!(out.status.code(), Some(2), "{args:?}");
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(stderr.contains(says), "{args:?}: {stderr}");

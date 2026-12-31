@@ -2,14 +2,17 @@
 //! `--history git` and two tenants: a source is read as its namespace's document as of
 //! a date, and the registry as whether a namespace answered then.
 
+#[path = "support/ready.rs"]
+mod ready;
+
 mod history_contract;
 
 use history_contract::{git, Binding};
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::{Child, Command};
+use std::time::Duration;
 
 const TENANTS: [&str; 2] = ["one.example", "other.example"];
 
@@ -38,37 +41,22 @@ fn get(addr: SocketAddr, host: &str, target: &str) -> Option<(u16, String)> {
 }
 
 impl Server {
+    /// The server on a port it picks itself, read from the line it prints once it
+    /// listens, or what it printed if it exited first.
     fn start(root: PathBuf, args: &[&str]) -> std::result::Result<Server, String> {
-        let addr = TcpListener::bind("127.0.0.1:0")
-            .and_then(|l| l.local_addr())
-            .expect("an ephemeral port");
         let mut command = Command::new(env!("CARGO_BIN_EXE_ikigai-name-server"));
-        command
-            .arg("--listen")
-            .arg(addr.to_string())
-            .arg("--root")
-            .arg(&root)
-            .args(args)
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped());
-        let child = command.spawn().expect("spawn ikigai-name-server");
-        let mut server = Server { child, addr, root };
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while get(server.addr, TENANTS[0], "/-/style").is_none() {
-            if let Some(status) = server.child.try_wait().expect("poll the server") {
-                let mut stderr = String::new();
-                let _ = server
-                    .child
-                    .stderr
-                    .take()
-                    .unwrap()
-                    .read_to_string(&mut stderr);
-                return Err(format!("{status}: {stderr}"));
+        command.arg("--root").arg(&root).args(args);
+        match ready::start(&mut command, None) {
+            Ok(ready) => Ok(Server {
+                child: ready.child,
+                addr: ready.addr,
+                root,
+            }),
+            Err(printed) => {
+                let _ = std::fs::remove_dir_all(&root);
+                Err(printed)
             }
-            assert!(Instant::now() < deadline, "the server never answered");
-            std::thread::sleep(Duration::from_millis(50));
         }
-        Ok(server)
     }
 }
 
