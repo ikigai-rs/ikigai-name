@@ -168,7 +168,7 @@ The names console is a program of its own and has its own statement:
   and hosts in plain text. The startup line says how often targets are checked; job failures
   are labeled `target health job`. No response body or transport error text is emitted.
 - **The standalone server's terminal text** (`src/bin/server.rs`, `src/bin/server/git.rs`): its usage
-  text, a startup line saying where it listens, what it may read, which tenants it answers for,
+  text, a startup line, printed once it listens, saying the address it bound, what it may read, which tenants it answers for,
   whether it counts names and how often it reads repositories, refusals starting
   `ikigai-name-server:`, with `--count-names` a line for each flush that failed or dropped names, and
   with `--git` a refresh's line whenever a namespace's answer changes. The webhook's refusals are
@@ -358,3 +358,4 @@ you are comfortable sharing them. Anything security-sensitive goes through
 | 2026-11-12 | Record Pass / Fail / Blocked results with scope and evidence; rerun automated checks on main and mark historical browser runs and unrun assistive-technology checks Blocked. |
 | 2026-11-26 | The `--history` refusals: an unknown kind, a build without the feature, a site that is not the top of a repository, a host that is not Unix, a git that times out, and a read past the 4 in flight. Plain text and refusals only; the page is unchanged. `tests/history_http.rs` checks the unknown kind's and the missing `.git`'s sentences and exit status; the server's unit tests check the timeout's and the busy read's sentences, statuses and `Retry-After`. The no-feature and non-Unix sentences are not exercised: CI builds every feature, on Linux. |
 | 2026-12-01 | A redirect namespace answers its redirect whatever `Accept` asks (ledger #3774): `Accept: application/rdf+xml` on a redirect path no longer gets the 406 sentence naming Turtle and HTML, which told a client to ask for a representation the path does not have. No new words; a hosted namespace's 406 is unchanged. `tests/server_http.rs` `a_redirect_ignores_accept` and `tests/tenancy_http.rs` `a_redirect_ignores_accept_on_its_own_tenant_alone` check status, `Location` and the unchanged refusals, with no assistive technology. |
+| 2026-12-31 | The server's start line names the address it bound, printed after it binds, so `--listen 127.0.0.1:0` names the real port, and the certificate permission's `--ask-listen` address likewise (ledger #5524). Same words otherwise. Every server test reads the port from this line through `tests/support/ready.rs`; no terminal assistive-technology evaluation. |
