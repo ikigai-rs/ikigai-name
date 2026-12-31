@@ -3186,3 +3186,143 @@ async fn a_program_can_still_ask_for_the_json_export() {
             .contains("content-type: application/x-tar"));
     }
 }
+
+async fn archive(kernel: &Kernel) -> Result<Vec<u8>, Error> {
+    let request = Request::new(Verb::Source, Iri::parse(&domain(HOST, ":export")).unwrap());
+    let cap = Capability::scoped([format!("{}{HOST}", data::CAP_READ)]);
+    Ok(kernel.issue(request, &cap).await?.bytes.to_vec())
+}
+
+fn with_documents(dir: &Dir) -> (Arc<Store>, Arc<Kernel>, PathBuf) {
+    let (store, kernel, table) = tabled(dir);
+    let site = table.parent().unwrap();
+    let mut registry = store.registry(HOST).unwrap();
+    let entries = registry["namespaces"].as_array_mut().unwrap();
+    for (prefix, strategy, key) in [("vocab", "hosted", "source"), ("copy", "mirror", "origin")] {
+        entries.push(
+            json!({"prefix":prefix, "owner":format!("urn:cap:name:admin:{prefix}"),
+            "strategy":strategy, (key):"urn:file:docs/caf%C3%A9.ttl"}),
+        );
+    }
+    std::fs::write(site.join("registry.json"), registry.to_string()).unwrap();
+    std::fs::create_dir(site.join("docs")).unwrap();
+    std::fs::write(site.join("docs/café.ttl"), VOCAB).unwrap();
+    (store, kernel, table)
+}
+
+const VOCAB: &str = "<https://id.example.org/vocab/a> <https://example.org/title> \"Café\" .\n";
+
+#[cfg(feature = "resolver")]
+#[path = "../../tests/support/ready.rs"]
+mod ready;
+
+#[cfg(feature = "resolver")]
+#[tokio::test]
+async fn a_second_server_answers_every_name_and_keeps_every_version() {
+    use std::io::{Read, Write};
+    use std::process::Command;
+
+    struct Server(ready::Ready);
+    impl Drop for Server {
+        fn drop(&mut self) {
+            let _ = self.0.child.kill();
+            let _ = self.0.child.wait();
+        }
+    }
+    fn start(root: &Dir) -> Server {
+        let binary =
+            std::path::Path::new(env!("CARGO_BIN_EXE_ikigai-name-console")).with_file_name(
+                format!("ikigai-name-server{}", std::env::consts::EXE_SUFFIX),
+            );
+        let mut command = Command::new(binary);
+        command
+            .arg("--root")
+            .arg(root.0.join("domain"))
+            .args(["--tenant", HOST]);
+        Server(ready::listening(&mut command, None))
+    }
+    fn get(server: &Server, name: &str) -> Vec<u8> {
+        let mut stream = std::net::TcpStream::connect(server.0.addr).unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(20)))
+            .unwrap();
+        write!(
+            stream,
+            "GET /{name} HTTP/1.1\r\nHost: {HOST}\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).unwrap();
+        raw
+    }
+
+    let original = dir();
+    let (store, _, _) = with_documents(&original);
+    let before = start(&original);
+    for (batch, by, last, status_new) in [
+        (
+            vec![
+                point("id/ann", "https://example.org/2"),
+                point("doc/new", "https://example.org/new"),
+            ],
+            "ann",
+            2,
+            303,
+        ),
+        (vec![retire("doc/new", "superseded")], "ben", 3, 410),
+        (vec![undo(3)], "ann", 4, 303),
+    ] {
+        store.commit(HOST, &batch, AT, by).unwrap();
+        let first = kernel(
+            store.clone(),
+            Look::default(),
+            "resolver.example".into(),
+            lookup(),
+        );
+        let copy = dir();
+        tar::Archive::new(archive(&first).await.unwrap().as_slice())
+            .unpack(&copy.0)
+            .unwrap();
+        let after = start(&copy);
+        for (path, status) in [
+            ("id/ann", 302),
+            ("id/gone", 410),
+            ("id/missing", 404),
+            ("doc/a", 303),
+            ("doc/new", status_new),
+            ("vocab", 200),
+            ("vocab/a", 200),
+            ("copy", 200),
+        ] {
+            let answer = get(&before, path);
+            assert!(
+                answer.starts_with(format!("HTTP/1.1 {status}").as_bytes()),
+                "{path}: {answer:?}"
+            );
+            if status == 200 {
+                assert!(answer.ends_with(VOCAB.as_bytes()));
+            }
+            assert_eq!(get(&after, path), answer, "{path}");
+        }
+
+        let restored = Arc::new(Store::open(&copy.0).unwrap());
+        assert_eq!(restored.hosts().unwrap(), [HOST]);
+        assert_eq!(restored.rows(HOST).unwrap(), store.rows(HOST).unwrap());
+        let second = kernel(
+            restored,
+            Look::default(),
+            "resolver.example".into(),
+            lookup(),
+        );
+        let changes = store.changes(HOST).unwrap();
+        assert_eq!(changes.len(), last);
+        let mut resources = vec![":name".to_owned(), ":change".to_owned()];
+        resources.extend(changes.iter().map(|c| format!(":change:id:{}", c.id)));
+        for tail in resources {
+            let request = Request::new(Verb::Source, Iri::parse(&domain(HOST, &tail)).unwrap());
+            let old = first.issue(request.clone(), &owner(HOST)).await.unwrap();
+            let new = second.issue(request, &owner(HOST)).await.unwrap();
+            assert_eq!(old.bytes, new.bytes, "{tail}");
+        }
+    }
+}
