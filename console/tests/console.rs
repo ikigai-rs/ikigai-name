@@ -646,9 +646,27 @@ async fn a_name_tried_here_is_answered_as_the_resolver_answers_it() {
 fn one_console_holds_a_folder_at_a_time() {
     let dir = dir();
     let held = Store::open(&dir.0).unwrap();
-    assert!(matches!(Store::open(&dir.0), Err(Error::Conflict(_))));
+    let refused = Store::open(&dir.0).unwrap_err();
+    assert!(
+        matches!(&refused, Error::Conflict(message) if message == &format!(
+            "another console is already running on {}", dir.0.display()
+        ))
+    );
     drop(held);
     Store::open(&dir.0).unwrap();
+}
+
+#[test]
+fn opening_waits_for_a_briefly_held_lock() {
+    let dir = dir();
+    let held = Store::open(&dir.0).unwrap();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        drop(held);
+    });
+    let reopened = Store::open(&dir.0).unwrap();
+    release.join().unwrap();
+    drop(reopened);
 }
 
 // ---- who may do what --------------------------------------------------------------------
@@ -3502,4 +3520,32 @@ async fn an_export_carries_the_saved_repository_document_status_and_shape() {
             text.as_bytes()
         );
     }
+}
+
+/// Between fork and exec a child holds a copy of every descriptor, the folder's lock included.
+/// Without the wait in `Store::open`, about 1 reopening in 90 was refused (ledger #5600).
+#[test]
+fn a_folder_reopens_while_programs_are_starting() {
+    use std::process::Command;
+    use std::sync::atomic::AtomicBool;
+    const ROUNDS: usize = 5_000;
+    let dir = dir();
+    let done = Arc::new(AtomicBool::new(false));
+    let flag = done.clone();
+    let thread = std::thread::spawn(move || {
+        while !flag.load(Ordering::Relaxed) {
+            Command::new("true").status().unwrap();
+        }
+    });
+    let mut failures = 0;
+    for _ in 0..ROUNDS {
+        let store = Store::open(&dir.0).unwrap();
+        drop(store);
+        if Store::open(&dir.0).is_err() {
+            failures += 1;
+        }
+    }
+    done.store(true, Ordering::Relaxed);
+    thread.join().unwrap();
+    assert_eq!(failures, 0, "refused, of {ROUNDS} reopenings");
 }

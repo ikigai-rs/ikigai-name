@@ -39,7 +39,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use ikigai_core::{Error, Redirect, ReprType, Representation};
 use ikigai_name::admin::admin_scope;
@@ -1370,12 +1370,26 @@ impl Store {
             .write(true)
             .open(&lock)
             .map_err(|e| io(&lock, e))?;
-        flock(&held, FlockOperation::NonBlockingLockExclusive).map_err(|_| {
-            Error::Conflict(format!(
-                "another console is already running on {}",
-                root.display()
-            ))
-        })?;
+        // A child between fork and exec can briefly retain the previous store's lock even
+        // after its owner closes it. Allow that child to exec before refusing a restart.
+        let deadline = Instant::now() + Duration::from_millis(500);
+        loop {
+            match flock(&held, FlockOperation::NonBlockingLockExclusive) {
+                Ok(()) => break,
+                Err(rustix::io::Errno::WOULDBLOCK) if Instant::now() < deadline => {
+                    std::thread::sleep(
+                        Duration::from_millis(5)
+                            .min(deadline.saturating_duration_since(Instant::now())),
+                    );
+                }
+                Err(_) => {
+                    return Err(Error::Conflict(format!(
+                        "another console is already running on {}",
+                        root.display()
+                    )));
+                }
+            }
+        }
         let store = Store {
             root,
             writing: Mutex::new(()),
