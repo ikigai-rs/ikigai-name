@@ -318,7 +318,8 @@ read it again and check the retirement before retrying.
 
 The admin endpoint remembers the previous entry and, with a kernel clock, the
 retirement time in memory. The stored registry still holds only the retirement
-reason. After a restart or for an older retirement, ask the operator to restore
+reason. After a restart, for an older retirement, or when another
+process or a hand edit retired the name, ask the operator to restore
 the previous entry from registry history. For a name retired in the console,
 open the retirement in **History** and choose **Check the undo**. The console
 keeps its own history across restarts.

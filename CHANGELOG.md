@@ -6,6 +6,7 @@
   with an ordinary `urn:name:admin` update now fail without a write. To undo a retirement
   on the same running endpoint, send `prefix=<prefix> strategy=undo if-match=<content ID>`
   using the retired `urn:name:registry-source` version. Change the answer separately.
+  A second `Delete` keeps the first reason and writes nothing; it used to replace the reason.
   The registry format is unchanged. Older retirements need the operator's history.
 
 - **Console forms fit on narrow screens** (ledger #5566). At 320 CSS pixels, long domain
