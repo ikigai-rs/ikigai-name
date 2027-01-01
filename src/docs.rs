@@ -171,9 +171,8 @@ pub const HIGH_CONTRAST: Palette = Palette {
 /// Every offered palette, in chooser order.
 pub const PALETTES: [Palette; 3] = [LIGHT, DARK, HIGH_CONTRAST];
 
-/// The palette named by `theme=`, or [`LIGHT`] for `auto` and anything
-/// unrecognized — an unknown name must degrade to a readable page, never to no
-/// page.
+/// Look up a palette, falling back to [`LIGHT`] for direct callers. The page
+/// and style endpoints validate their theme before rendering.
 pub fn palette(name: &str) -> Palette {
     PALETTES
         .iter()
@@ -558,6 +557,20 @@ fn page_html(
 
 // --- the endpoint -----------------------------------------------------------
 
+const THEMES: [&str; 4] = ["auto", "light", "dark", "contrast"];
+
+fn theme_arg<'a>(inv: &'a Invocation<'_>) -> Result<&'a str> {
+    let theme = inv.optional_str("theme")?.unwrap_or("auto").trim();
+    if THEMES.contains(&theme) {
+        Ok(theme)
+    } else {
+        Err(Error::InvalidArgument {
+            name: "theme".into(),
+            detail: format!("{theme:?} is not a theme. Choose auto, light, dark or contrast."),
+        })
+    }
+}
+
 /// `urn:name:docs` — a namespace, documented for people.
 pub fn docs() -> AsyncFnEndpoint {
     AsyncFnEndpoint::new("docs", |inv: &Invocation<'_>| -> InvokeFuture<'_> {
@@ -572,10 +585,7 @@ pub fn docs() -> AsyncFnEndpoint {
                 .map_err(|_| Error::MissingArgument("prefix".into()))?
                 .trim()
                 .to_string();
-            let theme = inv
-                .inline_str("theme")
-                .map(|t| t.trim().to_string())
-                .unwrap_or_else(|_| "auto".to_string());
+            let theme = theme_arg(inv)?;
 
             let registry = load(inv).await?;
             let found = resolve_path(&registry, &prefix, inv.capability, None)?;
@@ -633,11 +643,10 @@ pub fn docs() -> AsyncFnEndpoint {
             // detail filled in, which is what the page's own links ask for so
             // they work without JavaScript.
             let wanted = inv
-                .inline_str("term")
-                .ok()
+                .optional_str("term")?
                 .map(|t| t.trim().to_string())
                 .filter(|t| !t.is_empty());
-            let page = match inv.inline_str("view").ok().map(str::trim) {
+            let page = match inv.optional_str("view")?.map(str::trim) {
                 None | Some("fragment") => false,
                 Some("page") => true,
                 Some(other) => {
@@ -665,7 +674,7 @@ pub fn docs() -> AsyncFnEndpoint {
                         let selected = Some(term);
                         page_html(
                             &prefix,
-                            &theme,
+                            theme,
                             &graph,
                             &terms,
                             &referenced,
@@ -676,7 +685,7 @@ pub fn docs() -> AsyncFnEndpoint {
                         detail_html(term, tenant)
                     }
                 }
-                None => page_html(&prefix, &theme, &graph, &terms, &referenced, None, tenant),
+                None => page_html(&prefix, theme, &graph, &terms, &referenced, None, tenant),
             };
             // ★ `.cacheable()` is a claim that THIS computation is pure — the
             // same registry, graph and arguments always render the same page —
@@ -725,7 +734,7 @@ pub fn docs() -> AsyncFnEndpoint {
                     .input(
                         ArgSpec::new("theme")
                             .summary("color theme; `auto` follows prefers-color-scheme")
-                            .one_of(["auto", "light", "dark", "contrast"])
+                            .one_of(THEMES)
                             .default_value("auto")
                             .optional()
                             .class(XSD_STRING),
@@ -739,8 +748,7 @@ pub fn docs() -> AsyncFnEndpoint {
 ///
 /// A file rather than an inline `<style>`, because a door's default
 /// `Content-Security-Policy` refuses inline style and the page would then have
-/// no palette at all (ledger #2737). A pure function of `theme`, so cacheable;
-/// an unknown theme degrades to the light palette, like the page's.
+/// no palette at all (ledger #2737). A pure function of `theme`, so cacheable.
 ///
 /// ```
 /// use ikigai_core::{Endpoint, Verb};
@@ -757,11 +765,8 @@ pub fn docs() -> AsyncFnEndpoint {
 pub fn style() -> AsyncFnEndpoint {
     AsyncFnEndpoint::new("style", |inv: &Invocation<'_>| -> InvokeFuture<'_> {
         Box::pin(async move {
-            let theme = inv
-                .inline_str("theme")
-                .map(|t| t.trim().to_string())
-                .unwrap_or_else(|_| "auto".to_string());
-            Ok(Representation::new(text_css(), stylesheet(&theme).into_bytes()).cacheable())
+            let theme = theme_arg(inv)?;
+            Ok(Representation::new(text_css(), stylesheet(theme).into_bytes()).cacheable())
         })
     })
     .with_description(
@@ -778,7 +783,7 @@ pub fn style() -> AsyncFnEndpoint {
                     .input(
                         ArgSpec::new("theme")
                             .summary("color theme; `auto` follows prefers-color-scheme")
-                            .one_of(["auto", "light", "dark", "contrast"])
+                            .one_of(THEMES)
                             .default_value("auto")
                             .optional()
                             .class(XSD_STRING),

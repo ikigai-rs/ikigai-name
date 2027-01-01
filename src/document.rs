@@ -137,17 +137,9 @@ fn negotiate<'a>(inv: &'a Invocation<'_>, seen: Option<Arc<Seen>>) -> InvokeFutu
         // rather than a query parameter.
         let path = match inv.bindings.get("path") {
             Some(bound) => bound.trim().to_string(),
-            None => inv
-                .inline_str("path")
-                .or_else(|_| inv.inline_str("content"))
-                .map_err(|_| Error::MissingArgument("path".into()))?
-                .trim()
-                .to_string(),
+            None => crate::named_or_piped(inv, "path")?,
         };
-        let wanted = inv
-            .inline_str("as")
-            .map(bare)
-            .unwrap_or_else(|_| CANONICAL.to_string());
+        let wanted = bare(inv.optional_str("as")?.unwrap_or(CANONICAL));
 
         let at = as_of_arg(inv)?;
         if at.is_some() && bare(&wanted) == HTML {
@@ -287,13 +279,13 @@ fn negotiate<'a>(inv: &'a Invocation<'_>, seen: Option<Arc<Seen>>) -> InvokeFutu
                 Iri::parse("urn:name:docs").map_err(|e| Error::Endpoint(format!("name: {e}")))?;
             let mut request = Request::new(Verb::Source, iri)
                 .with_arg("prefix", ArgRef::Inline(prefix.clone().into_bytes()));
-            if let Ok(theme) = inv.inline_str("theme") {
+            if let Some(theme) = inv.optional_str("theme")? {
                 request = request.with_arg("theme", ArgRef::Inline(theme.as_bytes().to_vec()));
             }
             // A term asked for at the document's own IRI is the page's link,
             // followed with or without JavaScript: always a whole page with
             // that term's detail filled in (htmx selects the region from it).
-            if let Ok(term) = inv.inline_str("term") {
+            if let Some(term) = inv.optional_str("term")? {
                 request = request
                     .with_arg("term", ArgRef::Inline(term.as_bytes().to_vec()))
                     .with_arg("view", ArgRef::Inline(b"page".to_vec()));
@@ -503,7 +495,7 @@ mod tests {
     /// selected and driven; the real conversion is another module's business.
     fn fake_jsonld() -> FnEndpoint {
         FnEndpoint::new("turtle-to-jsonld", |inv: &Invocation<'_>| {
-            let source = inv.inline_str("content").unwrap_or_default();
+            let source = inv.inline_str("content")?;
             Ok(Representation::new(
                 ReprType::new("application/ld+json"),
                 format!("{{\"transrepted\":{}}}", source.len()).into_bytes(),

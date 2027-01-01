@@ -140,7 +140,7 @@ struct ReaderLog {
 fn stand_in_reader(repo: PathBuf, log: Arc<ReaderLog>) -> FnEndpoint {
     FnEndpoint::new("git-read", move |inv: &Invocation<'_>| {
         log.reads.fetch_add(1, Ordering::Relaxed);
-        if let Ok(token) = inv.inline_str("token") {
+        if let Some(token) = inv.optional_str("token")? {
             log.tokens.lock().unwrap().push(token.to_string());
         }
         if let Some(why) = log.fail_with.lock().unwrap().clone() {
@@ -157,8 +157,8 @@ fn stand_in_reader(repo: PathBuf, log: Arc<ReaderLog>) -> FnEndpoint {
                 .output()
                 .map_err(|e| Error::Endpoint(e.to_string()))
         };
-        let rev = match inv.inline_str("as-of") {
-            Ok(at) => {
+        let rev = match inv.optional_str("as-of")? {
+            Some(at) => {
                 let until = format!("--until={at}");
                 let listed = git(&["log", "-1", "--format=%H", &until, branch, "--", path])?;
                 let rev = String::from_utf8_lossy(&listed.stdout).trim().to_string();
@@ -167,7 +167,7 @@ fn stand_in_reader(repo: PathBuf, log: Arc<ReaderLog>) -> FnEndpoint {
                 }
                 rev
             }
-            Err(_) => branch.to_string(),
+            None => branch.to_string(),
         };
         let shown = git(&["show", &format!("{rev}:{path}")])?;
         if !shown.status.success() {
@@ -194,7 +194,7 @@ fn store(writes: Arc<AtomicUsize>, reads: Arc<AtomicUsize>) -> FnEndpoint {
             let current = held
                 .get(&key)
                 .map(|bytes| repr(bytes).content_id().to_string());
-            if current != inv.inline_str("if-match").ok().map(str::to_string) {
+            if current.as_deref() != inv.optional_str("if-match")? {
                 return Err(Error::Conflict(format!("{key} changed")));
             }
             let content = inv.inline_arg("content")?.to_vec();
@@ -1303,4 +1303,32 @@ fn the_forge_reader_reads_as_of_through_the_commit_it_finds() {
     ))
     .expect_err("nothing by then");
     assert!(matches!(err, Error::NotFound(_)), "{err:?}");
+}
+
+#[path = "support/optional.rs"]
+mod optional;
+
+#[test]
+fn an_unreadable_token_never_sends_an_anonymous_request() {
+    let (kernel, forge) = forge_world();
+    optional::refuses_unreadable(
+        &kernel,
+        forge_read("https://forge.example/acme/vocab.git", &[]),
+        "token",
+    );
+    assert!(forge.sent.lock().unwrap().is_empty());
+}
+
+#[test]
+fn an_unreadable_branch_hint_still_refreshes_the_configured_branch() {
+    let world = World::new("hosted", false);
+    world.scratch.push(&vocabulary("one"));
+    let request = Request::new(Verb::Sink, Iri::parse("urn:name:git-refresh:acme").unwrap())
+        .with_arg(
+            "content",
+            ArgRef::Content(ikigai_core::ContentId::of(b"push")),
+        );
+    block_on(world.kernel.issue(request, &world.refresh_capability())).unwrap();
+    assert_eq!(world.reads(), 1);
+    assert!(world.read().unwrap().contains("one"));
 }

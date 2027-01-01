@@ -653,3 +653,52 @@ fn the_delegate_refuses_an_invalid_as_of_before_contacting_the_upstream() {
     assert!(matches!(err, Error::InvalidArgument { name, .. } if name == "as-of"));
     assert!(asked.lock().unwrap().is_empty());
 }
+
+#[path = "support/optional.rs"]
+mod optional;
+
+#[test]
+fn unreadable_names_do_not_select_piped_content() {
+    let kernel = kernel(REGISTRY_JSON, None);
+    for (target, field) in [
+        ("urn:name:resolve", "path"),
+        ("urn:name:document", "path"),
+        ("urn:name:resolution", "iri"),
+    ] {
+        let request = Request::new(Verb::Source, Iri::parse(target).unwrap());
+        let piped = request.clone().with_arg(
+            "content",
+            ArgRef::Inline(b"tag:urnid.org,2026:vocab:a".to_vec()),
+        );
+        block_on(kernel.issue(piped.clone(), &Capability::root())).unwrap();
+        optional::refuses_unreadable(&kernel, piped, field);
+        optional::refuses_unreadable(&kernel, request, "content");
+    }
+}
+
+#[test]
+fn unreadable_forwarding_options_never_contact_the_upstream() {
+    let asked = Asked::default();
+    let kernel = kernel("{}", Some(asked.clone()));
+    let request = Request::new(Verb::Source, Iri::parse("urn:name:delegate").unwrap())
+        .with_arg("upstream", ArgRef::Inline(b"https://urnid.org/".to_vec()))
+        .with_arg("name", ArgRef::Inline(b"acme/a".to_vec()));
+    for field in ["as", "face", "as-of"] {
+        optional::refuses_unreadable(&kernel, request.clone(), field);
+    }
+    assert!(asked.lock().unwrap().is_empty());
+}
+
+#[test]
+fn unreadable_resolution_formats_are_refused_on_both_routes() {
+    let kernel = kernel(REGISTRY_JSON, None);
+    let by_name = Request::new(Verb::Source, Iri::parse("urn:name:resolution").unwrap())
+        .with_arg("iri", ArgRef::Inline(b"urn:urnid:vocab:a".to_vec()));
+    let bound = Request::new(
+        Verb::Source,
+        Iri::parse("urn:name:resolution:iri:urn:urnid:vocab:a").unwrap(),
+    );
+    for request in [by_name, bound] {
+        optional::refuses_unreadable(&kernel, request, "as");
+    }
+}

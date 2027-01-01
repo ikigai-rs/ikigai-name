@@ -214,7 +214,8 @@ the owner's shapes.
 - **Color is checked.** Three palettes (light, dark, high contrast) plus `auto`, which follows
   `prefers-color-scheme`. In every palette body text, muted text and links clear 4.5:1 on the
   page, inline code text clears 4.5:1 on its own background, borders clear 3:1, and the
-  high-contrast palette's text clears 7:1. An unknown theme name falls back to the light palette.
+  high-contrast palette's text clears 7:1. The page and stylesheet refuse an unknown
+  `theme` and name the four choices. The palette helper still falls back to light for direct callers.
 - **Focus is visible**: a term link, the theme select, the Apply button and the detail region show
   a 3-pixel outline in the link color on keyboard focus.
 - **Motion**: `prefers-reduced-motion: reduce` turns off every transition and animation.
@@ -257,7 +258,7 @@ browser renders it or how assistive technology presents it.
 | Check | Result | Evidence |
 |---|---|---|
 | Palette text, code, edges and high-contrast ratios | Pass | `src/docs.rs`: `every_palette_clears_the_text_floor`, `every_palette_clears_the_ui_floor_for_edges`, `code_is_readable_on_its_own_background`, `the_high_contrast_palette_clears_the_enhanced_floor`, via the all-feature command above, using `ikigai-a11y` 0.4.0. Measures specified color pairs, not rendered contrast in every state. |
-| Automatic and unknown themes; reduced-motion CSS | Pass | `src/docs.rs`: `auto_emits_both_schemes_behind_the_media_query`, `an_unknown_theme_degrades_to_a_readable_palette`, `reduced_motion_is_honored`. Checks emitted CSS, not browser preference behavior. |
+| Automatic theme and palette fallback; reduced-motion CSS | Pass | `src/docs.rs`: `auto_emits_both_schemes_behind_the_media_query`, `an_unknown_theme_degrades_to_a_readable_palette`, `reduced_motion_is_honored`. Checks emitted CSS, not browser preference behavior. |
 | Theme chooser without JavaScript | Pass | `src/docs.rs`: `the_chooser_works_without_javascript` checks the GET form, visible label and Apply button outside `noscript`; `tests/server_http.rs`: `every_url_the_page_names_is_served` exercises submission over HTTP. No interactive JavaScript-off browser run. |
 | Page language, term list, live-region markup, links, assets and selected detail | Pass | `src/docs.rs`: `the_page_lists_terms_and_targets_the_detail_pane`, `a_term_is_a_link_htmx_enhances`, `the_page_links_its_assets_and_inlines_none`, `a_page_with_a_term_fills_the_region`. Checks generated markup, not live announcements or focus behavior. |
 | Vocabulary text and attribute escaping | Pass | `src/docs.rs`: `term_text_is_escaped`, `hostile_names_are_escaped_in_attributes_and_text`; `tests/git_source.rs`: `the_page_is_generated_and_what_the_repository_says_in_it_is_escaped`. No browser execution. |
@@ -360,3 +361,4 @@ you are comfortable sharing them. Anything security-sensitive goes through
 | 2026-12-01 | A redirect namespace answers its redirect whatever `Accept` asks (ledger #3774): `Accept: application/rdf+xml` on a redirect path no longer gets the 406 sentence naming Turtle and HTML, which told a client to ask for a representation the path does not have. No new words; a hosted namespace's 406 is unchanged. `tests/server_http.rs` `a_redirect_ignores_accept` and `tests/tenancy_http.rs` `a_redirect_ignores_accept_on_its_own_tenant_alone` check status, `Location` and the unchanged refusals, with no assistive technology. |
 | 2026-12-31 | The server's start line names the address it bound, printed after it binds, so `--listen 127.0.0.1:0` names the real port, and the certificate permission's `--ask-listen` address likewise (ledger #5524). Same words otherwise. Every server test reads the port from this line through `tests/support/ready.rs`; no terminal assistive-technology evaluation. |
 | 2026-12-31 | The [console's export](console/ACCESSIBILITY.md#what-people-read) names the archive format on History and names an unreadable file in words (ledger #5477). The console statement records the wording, browser results and unrun checks. The resolver's output is unchanged. |
+| 2027-01-01 | Optional argument refusals name the input and the problem (ledger #4383). The page and stylesheet list the theme choices in a refusal. `tests/through_sparql.rs` checks the wording and unreadable inputs. No markup or color changes. No browser or assistive technology run. |

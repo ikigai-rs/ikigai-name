@@ -112,11 +112,7 @@ pub(crate) fn require_admin(
 }
 
 fn required(inv: &Invocation<'_>, name: &'static str) -> Result<String> {
-    let value = inv
-        .inline_str(name)
-        .map_err(|_| Error::MissingArgument(name.to_string()))?
-        .trim()
-        .to_string();
+    let value = inv.inline_str(name)?.trim().to_string();
     if value.is_empty() {
         return Err(Error::MissingArgument(name.to_string()));
     }
@@ -128,12 +124,7 @@ fn required(inv: &Invocation<'_>, name: &'static str) -> Result<String> {
 /// the prefix on the pipe, and a top-level `sink`'s body lands the same way.
 /// `prefix` by name wins when both are present.
 fn prefix_arg(inv: &Invocation<'_>) -> Result<String> {
-    let value = inv
-        .inline_str("prefix")
-        .or_else(|_| inv.inline_str("content"))
-        .map_err(|_| Error::MissingArgument("prefix".into()))?
-        .trim()
-        .to_string();
+    let value = crate::named_or_piped(inv, "prefix")?;
     if value.is_empty() {
         return Err(Error::MissingArgument("prefix".into()));
     }
@@ -204,12 +195,12 @@ fn strategy_from_args(inv: &Invocation<'_>) -> Result<Strategy> {
         "hosted" => Ok(Strategy::Hosted {
             source: required(inv, "source")?,
             names: names_arg(inv, "write any, exact or terms")?.unwrap_or_default(),
-            documents: match inv.inline_str("documents") {
-                Ok(value) => serde_json::from_str(value).map_err(|e| Error::InvalidArgument {
+            documents: match inv.optional_str("documents")? {
+                Some(value) => serde_json::from_str(value).map_err(|e| Error::InvalidArgument {
                     name: "documents".into(),
                     detail: format!("write a JSON list of document names: {e}"),
                 })?,
-                Err(_) => Vec::new(),
+                None => Vec::new(),
             },
         }),
         "redirect" => {
@@ -218,7 +209,7 @@ fn strategy_from_args(inv: &Invocation<'_>) -> Result<Strategy> {
             // is then not held. The strategy's own check refuses a missing one otherwise.
             let target = match names {
                 Some(Names::Exact) => inv
-                    .inline_str("target")
+                    .optional_str("target")?
                     .map(|s| s.trim().to_string())
                     .unwrap_or_default(),
                 _ => required(inv, "target")?,
@@ -227,7 +218,7 @@ fn strategy_from_args(inv: &Invocation<'_>) -> Result<Strategy> {
                 target,
                 status: status_arg(inv)?,
                 rules: rules_arg(inv)?,
-                table: table_arg(inv),
+                table: table_arg(inv)?,
                 names: names.unwrap_or_default(),
             })
         }
@@ -260,7 +251,7 @@ fn strategy_from_args(inv: &Invocation<'_>) -> Result<Strategy> {
 
 /// The optional `names`: `None` when the call leaves it out.
 fn names_arg(inv: &Invocation<'_>, choices: &str) -> Result<Option<Names>> {
-    let Ok(value) = inv.inline_str("names") else {
+    let Some(value) = inv.optional_str("names")? else {
         return Ok(None);
     };
     serde_json::from_value(serde_json::Value::String(value.trim().to_string()))
@@ -273,11 +264,11 @@ fn names_arg(inv: &Invocation<'_>, choices: &str) -> Result<Option<Names>> {
 
 /// The optional `table` of a redirect: the IRI of its table of names. Empty, as left
 /// out, names none; the strategy's own check refuses one that is not an IRI.
-fn table_arg(inv: &Invocation<'_>) -> Option<String> {
-    inv.inline_str("table")
-        .ok()
+fn table_arg(inv: &Invocation<'_>) -> Result<Option<String>> {
+    Ok(inv
+        .optional_str("table")?
         .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty()))
 }
 
 /// Refuse an update that would silently drop the table or `names: exact` the held
@@ -289,8 +280,18 @@ fn refuse_dropped_table(held: &Strategy, inv: &Invocation<'_>, prefix: &str) -> 
     let Strategy::Redirect { table, names, .. } = held else {
         return Ok(());
     };
-    let named = inv.inline_str("strategy").map(str::trim).unwrap_or("");
-    if let (Some(iri), Err(_)) = (table, inv.inline_str("table")) {
+    let named = inv.inline_str("strategy")?.trim();
+    let supplied_table = inv.optional_str("table")?.map(str::trim);
+    if table.is_some() && named != "redirect" && supplied_table.is_some_and(|s| !s.is_empty()) {
+        return Err(Error::InvalidArgument {
+            name: "table".into(),
+            detail: format!(
+                "the namespace {prefix:?} cannot keep its table with strategy {named:?}. \
+                 Send table= with no value to drop it. Nothing was written."
+            ),
+        });
+    }
+    if let (Some(iri), None) = (table, supplied_table) {
         let how = if named == "redirect" {
             format!("Send table={iri} to keep it, or table= with no value to drop it")
         } else {
@@ -308,7 +309,21 @@ fn refuse_dropped_table(held: &Strategy, inv: &Invocation<'_>, prefix: &str) -> 
             ),
         });
     }
-    if *names == Names::Exact && inv.inline_str("names").is_err() {
+    if *names != Names::Exact {
+        return Ok(());
+    }
+    if let Some(value) = inv.optional_str("names")? {
+        // Hosted and redirect validate their own modes in strategy_from_args.
+        if matches!(named, "mirror" | "content") && value.trim() != "any" {
+            return Err(Error::InvalidArgument {
+                name: "names".into(),
+                detail: format!(
+                    "the namespace {prefix:?} cannot use names={value:?} with strategy {named:?}. \
+                     Send names=any to drop the restriction. Nothing was written."
+                ),
+            });
+        }
+    } else {
         let how = if named == "redirect" {
             "Send names=exact to keep it, or names=any to drop it"
         } else {
@@ -340,7 +355,7 @@ fn entries_spec() -> ArgSpec {
 /// The optional `status` of a redirect. Absent means the default, because setting a
 /// strategy replaces the old one whole.
 fn status_arg(inv: &Invocation<'_>) -> Result<RedirectStatus> {
-    let Ok(raw) = inv.inline_str("status") else {
+    let Some(raw) = inv.optional_str("status")? else {
         return Ok(RedirectStatus::default());
     };
     raw.trim()
@@ -356,7 +371,7 @@ fn status_arg(inv: &Invocation<'_>) -> Result<RedirectStatus> {
 /// The optional `rules` of a redirect, as the JSON list the registry holds. They are
 /// checked with the rest of the strategy, by the same rule a file is held to.
 fn rules_arg(inv: &Invocation<'_>) -> Result<Vec<Rule>> {
-    let Ok(raw) = inv.inline_str("rules") else {
+    let Some(raw) = inv.optional_str("rules")? else {
         return Ok(Vec::new());
     };
     serde_json::from_str(raw).map_err(|e| Error::InvalidArgument {
@@ -375,7 +390,7 @@ fn status_spec() -> ArgSpec {
 /// The optional `repository` of a hosted or mirror namespace, as the JSON object the
 /// registry holds. It is checked with the rest of the entry, by the rule a file is held to.
 fn repository_arg(inv: &Invocation<'_>) -> Result<Option<Repository>> {
-    let Ok(raw) = inv.inline_str("repository") else {
+    let Some(raw) = inv.optional_str("repository")? else {
         return Ok(None);
     };
     serde_json::from_str(raw)
@@ -529,9 +544,9 @@ pub fn claim() -> AsyncFnEndpoint {
             // someone else's behalf can name a different one, and from then on
             // only that one administers it.
             let owner = inv
-                .inline_str("owner")
+                .optional_str("owner")?
                 .map(|s| s.trim().to_string())
-                .unwrap_or_else(|_| admin_scope(&prefix));
+                .unwrap_or_else(|| admin_scope(&prefix));
             refuse_unusable_owner(&owner)?;
 
             let (mut registry, token) = load_versioned(inv).await?;
@@ -630,9 +645,9 @@ pub fn admin() -> AsyncFnEndpoint {
             let message = match inv.request.verb {
                 Verb::Delete => {
                     let reason = inv
-                        .inline_str("reason")
+                        .optional_str("reason")?
                         .map(|s| s.trim().to_string())
-                        .unwrap_or_else(|_| "withdrawn".to_string());
+                        .unwrap_or_else(|| "withdrawn".to_string());
                     entry.strategy = Strategy::Retired {
                         reason: reason.clone(),
                     };
@@ -934,6 +949,54 @@ mod tests {
     }
 
     // --- claiming ----------------------------------------------------------
+
+    #[test]
+    fn unreadable_claim_and_admin_fields_leave_the_registry_alone() {
+        for (target, before) in [("urn:name:claim", EMPTY), ("urn:name:admin", ONE)] {
+            let store = Store::new(before);
+            let kernel = kernel(&store);
+            let check = |verb, args: &[(&str, &str)], field: &str| {
+                for bad in [
+                    ArgRef::Inline(vec![0xff]),
+                    ArgRef::Content(ikigai_core::ContentId::of(b"body")),
+                ] {
+                    let mut request = Request::new(verb, Iri::parse(target).unwrap());
+                    for &(key, value) in args {
+                        request = request.with_arg(key, ArgRef::Inline(value.as_bytes().to_vec()));
+                    }
+                    let result =
+                        block_on(kernel.issue(request.with_arg(field, bad), &Capability::root()));
+                    assert!(
+                        matches!(&result, Err(Error::InvalidArgument { name, detail }) if name == field && !detail.is_empty()),
+                        "{target} {field}: {result:?}"
+                    );
+                    assert_eq!(*store.0.lock().unwrap(), before);
+                }
+            };
+            let hosted = [
+                ("content", "resmud"),
+                ("strategy", "hosted"),
+                ("source", "urn:file:vocab"),
+            ];
+            for field in ["prefix", "content", "documents", "repository", "names"] {
+                check(Verb::Sink, &hosted, field);
+            }
+            let redirect = [
+                ("prefix", "resmud"),
+                ("strategy", "redirect"),
+                ("names", "exact"),
+                ("table", "urn:file:table"),
+            ];
+            for field in ["status", "rules", "table", "target"] {
+                check(Verb::Sink, &redirect, field);
+            }
+            if target == "urn:name:claim" {
+                check(Verb::Sink, &hosted, "owner");
+            } else {
+                check(Verb::Delete, &[("prefix", "resmud")], "reason");
+            }
+        }
+    }
 
     #[test]
     fn a_claim_records_the_namespace_and_defaults_the_owner() {

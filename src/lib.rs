@@ -158,15 +158,15 @@ async fn read_registry(inv: &Invocation<'_>) -> Result<(Arc<Registry>, ContentId
         .map_err(|e| Error::Endpoint(format!("name: {REGISTRY_IRI} is not a valid registry: {e}")))
 }
 
-/// The `path` argument, with the piped-`content` fallback every pipeline
-/// citizen offers. Neither present is a typed `MissingArgument` naming `path`
-/// — the contract's name for it — so a caller (or `urn:kernel:validate`) can
-/// act on it rather than parse prose.
-fn path_arg(inv: &Invocation<'_>) -> Result<String> {
-    let raw = inv
-        .inline_str("path")
-        .or_else(|_| inv.inline_str("content"))
-        .map_err(|_| Error::MissingArgument("path".into()))?;
+/// The named argument wins. Only its absence selects piped content. When
+/// both are absent, report the name from the endpoint's contract.
+fn named_or_piped(inv: &Invocation<'_>, name: &str) -> Result<String> {
+    let raw = match inv.optional_str(name)? {
+        Some(value) => value,
+        None => inv
+            .optional_str("content")?
+            .ok_or_else(|| Error::MissingArgument(name.into()))?,
+    };
     Ok(raw.trim().to_string())
 }
 
@@ -254,7 +254,7 @@ fn resolve_counted_by(seen: Option<Arc<Seen>>) -> AsyncFnEndpoint {
     AsyncFnEndpoint::new("resolve", move |inv: &Invocation<'_>| -> InvokeFuture<'_> {
         let seen = seen.clone();
         Box::pin(async move {
-            let path = path_arg(inv)?;
+            let path = named_or_piped(inv, "path")?;
             // The same resolution `urn:name:resolution` answers, as its one line.
             resolution::resolve_in(inv, seen.as_deref(), &path, TEXT_PLAIN_UTF8).await
         })

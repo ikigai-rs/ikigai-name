@@ -109,10 +109,8 @@ pub(crate) fn as_of_input() -> ArgSpec {
 /// A value that cannot be read is refused rather than treated as absent, since
 /// treating it as absent would answer today's document to a question about the past.
 pub(crate) fn as_of_arg(inv: &Invocation<'_>) -> Result<Option<AsOf>> {
-    let raw = match inv.inline_str(AS_OF) {
-        Ok(raw) => raw,
-        Err(Error::MissingArgument(_)) => return Ok(None),
-        Err(other) => return Err(other),
+    let Some(raw) = inv.optional_str(AS_OF)? else {
+        return Ok(None);
     };
     parse_as_of(raw.trim())
         .map(Some)

@@ -735,6 +735,8 @@ fn now_utc(inv: &Invocation<'_>) -> Option<String> {
 /// The branch a push payload names, if it names another. A payload that cannot be read
 /// means a refresh: it costs one read, and its signature has already been checked.
 fn other_branch(inv: &Invocation<'_>, repository: &Repository) -> Option<String> {
+    // optional-arg: deliberate: a signed push is only a hint to skip an
+    // unrelated branch. Without a readable hint, refresh the configured branch.
     let body = inv.inline_arg("content").ok()?;
     let payload: serde_json::Value = serde_json::from_slice(body).ok()?;
     let pushed = payload.get("ref")?.as_str()?;
@@ -1273,7 +1275,7 @@ pub fn forge_reader_for(forges: Vec<Forge>) -> AsyncFnEndpoint {
                 inv.inline_str("branch")?,
                 inv.inline_str("path")?,
             );
-            let token = inv.inline_str("token").ok();
+            let token = inv.optional_str("token")?;
             let at = as_of_arg(inv)?;
             let Some((forge, slug)) = forges
                 .iter()

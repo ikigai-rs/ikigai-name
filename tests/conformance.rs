@@ -331,7 +331,7 @@ impl Endpoint for SeenStore {
             Representation::new(ReprType::new("application/json"), doc.as_bytes().to_vec())
         };
         if inv.request.verb == Verb::Sink {
-            if let Ok(expected) = inv.inline_str("if-match") {
+            if let Some(expected) = inv.optional_str("if-match")? {
                 let current = docs
                     .get(&iri)
                     .map(|doc| served(doc).content_id().to_string());
@@ -450,7 +450,7 @@ fn sparql_stand_in(calls: Arc<AtomicUsize>) -> AsyncFnEndpoint {
             calls.fetch_add(1, Ordering::SeqCst);
             inv.inline_str("query")
                 .map_err(|_| Error::MissingArgument("query".into()))?;
-            if let Ok(graph) = inv.inline_str("graph") {
+            if let Some(graph) = inv.optional_str("graph")? {
                 let iri = Iri::parse(graph).map_err(|e| Error::Endpoint(e.to_string()))?;
                 inv.source(&iri).await?;
             }

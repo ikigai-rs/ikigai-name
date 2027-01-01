@@ -708,7 +708,7 @@ pub(crate) fn partition_count(seen: Arc<Seen>, kind: CountKind) -> AsyncFnEndpoi
                     detail: format!("{period:?} is not a month: write yyyy-mm, such as 2026-11"),
                 });
             }
-            let wanted = inv.inline_str("as").unwrap_or(TEXT_PLAIN);
+            let wanted = inv.optional_str("as")?.unwrap_or(TEXT_PLAIN);
             let wanted = wanted.split(';').next().unwrap_or(wanted).trim();
             if wanted != TEXT_PLAIN && wanted != TEXT_TURTLE {
                 return Err(Error::InvalidArgument {
@@ -865,7 +865,7 @@ pub fn monthly_report() -> AsyncFnEndpoint {
                     detail: format!("{period:?} is not a month: write yyyy-mm, such as 2026-11"),
                 });
             }
-            let wanted = inv.inline_str("as").unwrap_or(TEXT_PLAIN);
+            let wanted = inv.optional_str("as")?.unwrap_or(TEXT_PLAIN);
             if wanted != TEXT_PLAIN && wanted != TEXT_TURTLE {
                 return Err(Error::InvalidArgument {
                     name: "as".into(),

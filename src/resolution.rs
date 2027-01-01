@@ -513,18 +513,17 @@ pub fn delegate() -> AsyncFnEndpoint {
         Box::pin(async move {
             let upstream = inv.inline_str("upstream")?.trim().to_string();
             let name = inv.inline_str("name")?.trim().to_string();
-            let face = match inv.inline_str("face") {
-                Ok("document") => Face::Document,
-                Ok("resolution") | Err(Error::MissingArgument(_)) => Face::Resolution,
-                Ok(other) => {
+            let face = match inv.optional_str("face")? {
+                Some("document") => Face::Document,
+                Some("resolution") | None => Face::Resolution,
+                Some(other) => {
                     return Err(Error::InvalidArgument {
                         name: "face".into(),
                         detail: format!("{other:?} is not a face: write resolution or document"),
                     })
                 }
-                Err(other) => return Err(other),
             };
-            let wanted = inv.inline_str("as").ok().map(str::to_string);
+            let wanted = inv.optional_str("as")?;
             let at = as_of_arg(inv)?;
             let delegate = Strategy::Delegate {
                 upstream: upstream.clone(),
@@ -540,7 +539,7 @@ pub fn delegate() -> AsyncFnEndpoint {
                     format!("name: forwarding {name:?} to {upstream} needs {scope}").into(),
                 ));
             }
-            let url = upstream_url(&upstream, &name, face, wanted.as_deref(), at.as_ref());
+            let url = upstream_url(&upstream, &name, face, wanted, at.as_ref());
             let get =
                 Iri::parse(HTTP_GET_IRI).map_err(|e| Error::Endpoint(format!("name: {e}")))?;
             let request = Request::new(Verb::Source, get)
@@ -620,16 +619,15 @@ enum NameFrom {
 
 /// The faces a resolution answers, by `as=`.
 fn face_type(inv: &Invocation<'_>) -> Result<&'static str> {
-    let wanted = match inv.inline_str("as") {
+    let wanted = match inv.optional_str("as")? {
         // Case-insensitive, as a type and subtype are (RFC 9110 §8.3.1).
-        Ok(wanted) => wanted
+        Some(wanted) => wanted
             .split(';')
             .next()
             .unwrap_or(wanted)
             .trim()
             .to_ascii_lowercase(),
-        Err(Error::MissingArgument(_)) => return Ok(APPLICATION_JSON),
-        Err(other) => return Err(other),
+        None => return Ok(APPLICATION_JSON),
     };
     match wanted.as_str() {
         APPLICATION_JSON => Ok(APPLICATION_JSON),
@@ -717,11 +715,7 @@ fn name_from(inv: &Invocation<'_>, from: NameFrom) -> Result<String> {
             .get("iri")
             .map(|bound| bound.trim().to_string())
             .ok_or_else(|| Error::MissingArgument("iri".into())),
-        NameFrom::Argument => inv
-            .inline_str("iri")
-            .or_else(|_| inv.inline_str("content"))
-            .map(|raw| raw.trim().to_string())
-            .map_err(|_| Error::MissingArgument("iri".into())),
+        NameFrom::Argument => crate::named_or_piped(inv, "iri"),
     }
 }
 
