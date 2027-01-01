@@ -3522,20 +3522,23 @@ async fn an_export_carries_the_saved_repository_document_status_and_shape() {
     }
 }
 
+/// Between fork and exec a child holds a copy of every descriptor, the folder's lock included.
+/// Without the wait in `Store::open`, about 1 reopening in 90 was refused (ledger #5600).
 #[test]
-fn reproduce_lock_during_spawn() {
+fn a_folder_reopens_while_programs_are_starting() {
     use std::process::Command;
     use std::sync::atomic::AtomicBool;
+    const ROUNDS: usize = 5_000;
     let dir = dir();
     let done = Arc::new(AtomicBool::new(false));
     let flag = done.clone();
     let thread = std::thread::spawn(move || {
         while !flag.load(Ordering::Relaxed) {
-            Command::new("/bin/true").status().unwrap();
+            Command::new("true").status().unwrap();
         }
     });
     let mut failures = 0;
-    for _ in 0..100_000 {
+    for _ in 0..ROUNDS {
         let store = Store::open(&dir.0).unwrap();
         drop(store);
         if Store::open(&dir.0).is_err() {
@@ -3544,6 +3547,5 @@ fn reproduce_lock_during_spawn() {
     }
     done.store(true, Ordering::Relaxed);
     thread.join().unwrap();
-    eprintln!("lock failures: {failures}/100000");
-    assert_eq!(failures, 0);
+    assert_eq!(failures, 0, "refused, of {ROUNDS} reopenings");
 }

@@ -1372,7 +1372,7 @@ impl Store {
             .map_err(|e| io(&lock, e))?;
         // A child between fork and exec can briefly retain the previous store's lock even
         // after its owner closes it. Allow that child to exec before refusing a restart.
-        let deadline = Instant::now() + Duration::from_millis(100);
+        let deadline = Instant::now() + Duration::from_millis(500);
         loop {
             match flock(&held, FlockOperation::NonBlockingLockExclusive) {
                 Ok(()) => break,
