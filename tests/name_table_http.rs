@@ -74,6 +74,7 @@ struct Server {
     child: Child,
     addr: SocketAddr,
     root: PathBuf,
+    printed: ready::Printed,
 }
 
 impl Server {
@@ -92,6 +93,7 @@ impl Server {
             child: ready.child,
             addr: ready.addr,
             root,
+            printed: ready.printed,
         }
     }
 
@@ -224,8 +226,9 @@ fn a_bad_table_is_a_500_that_names_no_row_and_the_log_names_it() {
         "{}",
         r.body
     );
-    let log = std::fs::read_to_string(s.root.join("server.log")).unwrap();
-    assert!(log.contains("row 2 (\"held\") repeats"), "{log}");
+    s.printed.wait_for(Instant::now() + ready::START, |log| {
+        log.contains("row 2 (\"held\") repeats")
+    });
     // Every other namespace is served meanwhile.
     assert_eq!(s.get("/open/a%2Fb", None).status, 302);
     assert_eq!(s.get("/plain/x", None).status, 302);
@@ -240,10 +243,14 @@ fn a_missing_table_is_a_500_and_never_a_404() {
     assert_eq!(s.get("/plain/x", None).status, 302);
     // The reason goes to the log once, when it is first found ...
     assert_eq!(s.get("/missing/other", None).status, 500);
-    let refusals = || {
-        std::fs::read_to_string(s.root.join("server.log"))
-            .unwrap()
-            .lines()
+    // A different table refusal is printed after both missing-table requests. Seeing
+    // it proves the copying thread has passed all lines those requests could emit.
+    assert_eq!(s.get("/broken/held", None).status, 500);
+    let log = s.printed.wait_for(Instant::now() + ready::START, |log| {
+        log.contains("broken.names.json") && log.contains("row 2 (\"held\") repeats")
+    });
+    let refusals = |log: &str| {
+        log.lines()
             .filter(|l| {
                 l.contains("no-such.names.json")
                     && l.contains("\"missing\"")
@@ -251,14 +258,20 @@ fn a_missing_table_is_a_500_and_never_a_404() {
             })
             .count()
     };
-    assert_eq!(refusals(), 1, "logged once");
+    assert_eq!(refusals(&log), 1, "logged once");
     // ... and again only after the table has been read in between.
     std::fs::write(s.root.join("no-such.names.json"), EXACT).unwrap();
     assert_eq!(s.get("/missing/held", None).status, 302);
     std::fs::remove_file(s.root.join("no-such.names.json")).unwrap();
     assert_eq!(s.get("/missing/held", None).status, 500);
     assert_eq!(s.get("/missing/held", None).status, 500);
-    assert_eq!(refusals(), 2, "logged again after a read in between");
+    // Another distinct refusal marks the end of these requests' log lines.
+    std::fs::write(s.root.join("open.names.json"), BROKEN).unwrap();
+    assert_eq!(s.get("/open/held", None).status, 500);
+    let log = s.printed.wait_for(Instant::now() + ready::START, |log| {
+        log.contains("open.names.json") && log.contains("row 2 (\"held\") repeats")
+    });
+    assert_eq!(refusals(&log), 2, "logged again after a read in between");
 }
 
 #[test]
