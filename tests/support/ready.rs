@@ -54,6 +54,27 @@ impl Printed {
         self.0 .0.lock().expect("the printed text").text.clone()
     }
 
+    /// Wait until the collected log satisfies `ready`, returning its complete snapshot.
+    pub fn wait_for(&self, deadline: Instant, ready: impl Fn(&str) -> bool) -> String {
+        let (lock, cvar) = &*self.0;
+        let mut printing = lock.lock().expect("the printed text");
+        loop {
+            if ready(&printing.text) {
+                return printing.text.clone();
+            }
+            let now = Instant::now();
+            assert!(
+                !printing.ended && now < deadline,
+                "server log did not reach the expected state:\n{}",
+                printing.text
+            );
+            printing = cvar
+                .wait_timeout(printing, deadline - now)
+                .expect("the printed text")
+                .0;
+        }
+    }
+
     /// The first line holding `marker`, or `None` once the stream ends without one or
     /// `deadline` passes.
     pub fn line_with(&self, marker: &str, deadline: Instant) -> Option<String> {

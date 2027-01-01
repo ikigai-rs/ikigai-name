@@ -49,6 +49,7 @@ struct Server {
     addr: SocketAddr,
     root: PathBuf,
     log: PathBuf,
+    printed: ready::Printed,
 }
 
 impl Server {
@@ -65,6 +66,7 @@ impl Server {
             addr: ready.addr,
             root,
             log,
+            printed: ready.printed,
         }
     }
 
@@ -94,7 +96,7 @@ impl Server {
     }
 
     fn log(&self) -> String {
-        std::fs::read_to_string(&self.log).unwrap_or_default()
+        self.printed.text()
     }
 }
 
@@ -190,15 +192,11 @@ fn a_store_that_cannot_be_written_costs_a_client_nothing() {
     std::fs::write(root.join("seen"), "in the way").expect("block the store");
 
     assert_eq!(server.get("/resmud/core", None), 200);
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while !server.log().contains("stay buffered") {
-        assert!(
-            Instant::now() < deadline,
-            "the failure was never logged: {}",
-            server.log()
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    server
+        .printed
+        .wait_for(Instant::now() + ready::START, |log| {
+            log.contains("stay buffered")
+        });
     assert_eq!(server.get("/resmud/other", None), 200, "still resolving");
 
     std::fs::remove_file(root.join("seen")).expect("restore the store");
@@ -278,6 +276,7 @@ fn a_server_not_asked_to_count_writes_nothing() {
     let server = Server::start(root.clone(), &[]);
     assert_eq!(server.get("/resmud/core", None), 200);
     assert!(!root.join("seen").exists());
+    // Counting is declared on the startup line, already observed by listening().
     assert!(!server.log().contains("counting"), "{}", server.log());
 }
 
