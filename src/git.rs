@@ -98,7 +98,7 @@
 //! version refused at the time is answered as committed.
 
 use crate::document::CANONICAL;
-use crate::history::{absent, as_of_arg, AsOf, AS_OF};
+use crate::history::{absent, as_of_arg, now_utc, AsOf, AS_OF};
 use crate::load;
 use crate::registry::{segments, ClaimError, Namespace, Registry, Strategy};
 use crate::stat::text_answer;
@@ -724,12 +724,6 @@ fn recorded(reason: &str, token: Option<&str>) -> String {
         .take(MAX_REASON_CHARS)
         .collect();
     line
-}
-
-/// The current instant in UTC, on a kernel with a clock.
-fn now_utc(inv: &Invocation<'_>) -> Option<String> {
-    let seconds = i64::try_from(inv.now()?.as_millis() / 1_000).ok()?;
-    crate::history::format_utc(seconds)
 }
 
 /// The branch a push payload names, if it names another. A payload that cannot be read

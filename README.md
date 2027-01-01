@@ -301,6 +301,28 @@ instead: the claim survives, the prefix can never be re-issued, and dereferencin
 an IRI under it reports the retirement and its reason rather than pretending the
 namespace never existed.
 
+#### Undo a retirement (Unreleased)
+
+An ordinary `urn:name:admin` update to a retired prefix now fails without a write.
+Repeating `Delete` keeps the original retirement. To undo a mistake as the owner,
+read `urn:name:registry-source` after retirement and take that representation's
+content ID. Use these arguments on a Sink to `urn:name:admin`.
+
+```text
+prefix=acme strategy=undo if-match=<content ID of the retired registry>
+```
+
+Undo restores the complete previous entry, including any table, repository and
+recovery key. Send a separate update to change it. If the registry changed,
+read it again and check the retirement before retrying.
+
+The admin endpoint remembers the previous entry and, with a kernel clock, the
+retirement time in memory. The stored registry still holds only the retirement
+reason. After a restart or for an older retirement, ask the operator to restore
+the previous entry from registry history. For a name retired in the console,
+open the retirement in **History** and choose **Check the undo**. The console
+keeps its own history across restarts.
+
 ### Conditional registry writes
 
 Claim, update, and retirement read the registry through the kernel, retain the
@@ -1187,7 +1209,7 @@ new.
 | `urn:name:git-refresh:{prefix}` | Sink | read the repository again, and accept or refuse what it finds |
 | `urn:name:git-status:{prefix}` | Source | what those refreshes found, for the namespace's administrator |
 | `urn:name:claim` | Sink | claim a prefix nobody holds |
-| `urn:name:admin` | Sink · Delete | change how a namespace resolves · retire it |
+| `urn:name:admin` | Sink · Delete | change how a namespace resolves or undo a retirement · retire it |
 | `urn:name:namespace:prefix:{prefix}:name:{name}` | Source | one row of a redirect namespace's table of names, for its owner |
 | `urn:name:namespace:prefix:{prefix}:name` | Source | every row of that table, for its owner |
 | `urn:name:table-id:prefix:{prefix}` | Source | the content ID of that table, which a lookup reads instead of the table |

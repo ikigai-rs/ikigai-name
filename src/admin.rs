@@ -55,6 +55,8 @@ use ikigai_core::{
     Description, Error, Invocation, InvokeFuture, Iri, ReprType, Representation, Request, Result,
     Verb,
 };
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 /// The capability permitting a *new* namespace to be claimed — the signup gate.
 pub const CAP_CLAIM: &str = "urn:cap:name:claim";
@@ -617,40 +619,126 @@ pub fn claim() -> AsyncFnEndpoint {
     )
 }
 
-/// `urn:name:admin` — change how a namespace resolves (Sink), or retire it
-/// (Delete).
+/// The registry keeps only the reason. Keep one previous entry per retirement
+/// in this endpoint, so an undo can never supply a replacement target. Match
+/// the whole tombstone as well as the tenant before using that history.
+struct Retirement {
+    before: Namespace,
+    retired: Namespace,
+    at: Option<String>,
+}
+
+impl Retirement {
+    fn restore(&self, inv: &Invocation<'_>, token: &ContentId) -> Result<Namespace> {
+        let prefix = &self.retired.prefix;
+        let since = self
+            .at
+            .as_ref()
+            .map(|at| format!(" since {at}"))
+            .unwrap_or_default();
+        if inv.inline_str("strategy").map(str::trim).ok() != Some("undo")
+            || inv.inline_str("if-match").ok() != Some(token.to_string().as_str())
+        {
+            return Err(Error::Conflict(format!(
+                "name: {prefix:?} is retired{since}. Nothing was written. To restore its previous \
+                 entry, read {REGISTRY_IRI} again and send strategy=undo with if-match set to \
+                 its current content ID. Then make changes separately."
+            )));
+        }
+        if inv
+            .request
+            .args
+            .keys()
+            .any(|key| !matches!(key.as_str(), "prefix" | "content" | "strategy" | "if-match"))
+        {
+            return Err(Error::InvalidArgument {
+                name: "strategy".into(),
+                detail: format!(
+                    "name: {prefix:?} is retired{since}. Nothing was written. Send strategy=undo \
+                    with if-match alone for this prefix, then make changes separately."
+                ),
+            });
+        }
+        Ok(self.before.clone())
+    }
+}
+
+/// `urn:name:admin` — change how a namespace resolves or undo a retirement
+/// (Sink), or retire it (Delete).
 pub fn admin() -> AsyncFnEndpoint {
-    AsyncFnEndpoint::new("admin", |inv: &Invocation<'_>| -> InvokeFuture<'_> {
+    let retirements = Arc::new(Mutex::new(HashMap::new()));
+    AsyncFnEndpoint::new("admin", move |inv: &Invocation<'_>| -> InvokeFuture<'_> {
+        let retirements = Arc::clone(&retirements);
         Box::pin(async move {
             let prefix = prefix_arg(inv)?;
             let (mut registry, token) = load_versioned(inv).await?;
             let at = require_admin(&registry, inv.capability, &prefix, "administering")?;
             let entry = &mut registry.namespaces[at];
+            let key = (
+                crate::tenant::tenant_of(inv.capability).map(str::to_owned),
+                prefix.clone(),
+            );
 
-            let message = match inv.request.verb {
-                Verb::Delete => {
-                    let reason = inv
-                        .inline_str("reason")
-                        .map(|s| s.trim().to_string())
-                        .unwrap_or_else(|_| "withdrawn".to_string());
-                    entry.strategy = Strategy::Retired {
-                        reason: reason.clone(),
-                    };
-                    entry.repository = None;
-                    entry.recovery = None;
-                    entry.head = None;
-                    format!("retired {prefix}\t{reason}\n")
+            if let Strategy::Retired { reason } = &entry.strategy {
+                if inv.request.verb == Verb::Delete {
+                    return Ok(ok(format!("retired {prefix}\t{reason}\n")));
                 }
-                _ => {
-                    refuse_dropped_table(&entry.strategy, inv, &prefix)?;
-                    entry.strategy = strategy_from_args(inv)?;
-                    entry.repository = repository_arg(inv)?;
-                    entry.check().map_err(|e| claim_error(&prefix, e))?;
-                    format!("updated {prefix}\n")
+                let saved: Option<Arc<Retirement>> = retirements.lock().unwrap().get(&key).cloned();
+                let Some(saved) = saved.filter(|saved| saved.retired == *entry) else {
+                    return Err(Error::Conflict(format!(
+                        "name: {prefix:?} is retired. Nothing was written. This endpoint has no \
+                         previous entry to restore. Ask the operator to undo the retirement \
+                         from registry history."
+                    )));
+                };
+                *entry = saved.restore(inv, &token)?;
+                store(inv, &registry, token).await?;
+                // A new retirement may already have followed this undo.
+                let mut history = retirements.lock().unwrap();
+                if history.get(&key).is_some_and(|current| Arc::ptr_eq(current, &saved)) {
+                    history.remove(&key);
                 }
-            };
+                return Ok(ok(format!("updated {prefix}\n")));
+            }
+
+            if inv.inline_str("strategy").map(str::trim).ok() == Some("undo") {
+                return Err(Error::Conflict(format!(
+                    "name: {prefix:?} is active. There is no retirement to undo. Nothing was written."
+                )));
+            }
+            if inv.request.verb == Verb::Delete {
+                let before = entry.clone();
+                let reason = inv
+                    .inline_str("reason")
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_else(|_| "withdrawn".to_string());
+                entry.strategy = Strategy::Retired { reason: reason.clone() };
+                entry.repository = None;
+                entry.recovery = None;
+                entry.head = None;
+                let saved = Retirement {
+                    before,
+                    retired: entry.clone(),
+                    at: crate::history::now_utc(inv),
+                };
+                store(inv, &registry, token).await?;
+                retirements.lock().unwrap().insert(key, Arc::new(saved));
+                return Ok(ok(format!("retired {prefix}\t{reason}\n")));
+            }
+
+            if inv.request.args.contains_key("if-match")
+                && inv.inline_str("if-match")? != token.to_string()
+            {
+                return Err(Error::Conflict(format!(
+                    "name: {REGISTRY_IRI} changed. Nothing was written. Read it again before updating {prefix:?}."
+                )));
+            }
+            refuse_dropped_table(&entry.strategy, inv, &prefix)?;
+            entry.strategy = strategy_from_args(inv)?;
+            entry.repository = repository_arg(inv)?;
+            entry.check().map_err(|e| claim_error(&prefix, e))?;
             store(inv, &registry, token).await?;
-            Ok(ok(message))
+            Ok(ok(format!("updated {prefix}\n")))
         })
     })
     .with_description(
@@ -672,8 +760,14 @@ pub fn admin() -> AsyncFnEndpoint {
                     .input(content_spec())
                     .input(
                         ArgSpec::new("strategy")
-                            .summary("how it should resolve from now on")
-                            .one_of(["hosted", "redirect", "mirror", "content"])
+                            .summary("how it should resolve, or undo to restore the entry this endpoint retired")
+                            .one_of(["hosted", "redirect", "mirror", "content", "undo"])
+                            .class(XSD_STRING),
+                    )
+                    .input(
+                        ArgSpec::new("if-match")
+                            .summary("registry-source content ID to match before updating, required for undo")
+                            .optional()
                             .class(XSD_STRING),
                     )
                     .input(

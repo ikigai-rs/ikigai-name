@@ -1008,9 +1008,18 @@ async fn a_program_adds_points_retires_and_undoes_a_name() {
     let (_, answer) = send(at, &format!("GET {name}"), &[], "").await;
     assert!(answer.contains("\"reason\": \"moved\""), "{answer}");
     let change = format!("POST /domain/name/{HOST}/change");
+    let mixed = r#"{"undo":4,"target":"https://example.org/2"}"#;
+    let (code, _) = send(at, &change, &[JSON], mixed).await;
+    assert_eq!(code, 400, "undo and change are separate requests");
     let (code, answer) = send(at, &change, &[JSON], r#"{"undo":4}"#).await;
     assert_eq!(code, 200, "{answer}");
     assert!(answer.contains("urn:name:console:person:ann"), "{answer}");
+    let (_, answer) = send(at, &format!("GET {name}"), &[], "").await;
+    assert!(answer.contains("https://example.org/4"), "{answer}");
+    let (code, answer) = send(at, &format!("PUT {name}"), &[JSON], two).await;
+    assert_eq!(code, 200, "{answer}");
+    let (_, answer) = send(at, &format!("GET {name}"), &[], "").await;
+    assert!(answer.contains("https://example.org/2"), "{answer}");
     let (code, answer) = send(at, &change, &[JSON], r#"{"nmae":"id/x"}"#).await;
     assert_eq!(code, 400, "{answer}");
     assert!(answer.contains("nmae"), "{answer}");
