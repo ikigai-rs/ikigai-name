@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 760" width="1280" height="760" role="img" aria-labelledby="t d" font-family="system-ui, sans-serif">
+  <title id="t">The person page at desktop width, 1280 CSS pixels, light theme</title>
+  <desc id="d">Two columns inside a centered measure of about 64 characters per column pair. Left: the picture, the name as the main heading, the short text and the links. Right: the credential section, in the same order as on a phone. The footer runs across the bottom with the permanent name and the theme chooser. The reading and focus order is the same as at phone width: left column first, then right.</desc>
+  <rect width="1280" height="760" fill="#ffffff"/>
+  <rect x="0.5" y="0.5" width="1279" height="759" fill="none" stroke="#767676"/>
+  <circle cx="300" cy="120" r="64" fill="#f2f2f2" stroke="#767676"/>
+  <text x="300" y="124" font-size="13" fill="#595959" text-anchor="middle">picture</text>
+  <text x="200" y="240" font-size="34" font-weight="700" fill="#1a1a1a">Sam Rivera</text>
+  <text x="200" y="290" font-size="20" font-weight="700" fill="#1a1a1a">About</text>
+  <text x="200" y="318" font-size="16" fill="#1a1a1a">I build tools for libraries and archives, and teach</text>
+  <text x="200" y="340" font-size="16" fill="#1a1a1a">linked data to people who catalog things for a living.</text>
+  <text x="200" y="390" font-size="20" font-weight="700" fill="#1a1a1a">Links</text>
+  <text x="200" y="418" font-size="16" fill="#0b4fa8" text-decoration="underline">github.com/samrivera</text>
+  <text x="200" y="446" font-size="16" fill="#0b4fa8" text-decoration="underline">orcid.org/0000-0002-1825-0097</text>
+  <text x="200" y="474" font-size="16" fill="#0b4fa8" text-decoration="underline">social.example/@sam</text>
+  <text x="680" y="90" font-size="20" font-weight="700" fill="#1a1a1a">Credential</text>
+  <rect x="680" y="106" width="420" height="500" fill="none" stroke="#767676" rx="4"/>
+  <text x="700" y="140" font-size="17" font-weight="700" fill="#1a1a1a">What it says</text>
+  <text x="700" y="166" font-size="15" fill="#1a1a1a">Linked Data Foundations, release 2026.1</text>
+  <text x="700" y="188" font-size="15" fill="#1a1a1a">Issued by Example Academy to this name,</text>
+  <text x="700" y="210" font-size="15" fill="#1a1a1a">on 3 December 2026. Valid with no end date.</text>
+  <text x="700" y="232" font-size="15" fill="#595959">Self-paced exercises with evidence; not an exam.</text>
+  <text x="700" y="276" font-size="17" font-weight="700" fill="#1a1a1a">What was checked</text>
+  <text x="700" y="302" font-size="15" fill="#1a1a1a">This server checked the signature, the issuer's key</text>
+  <text x="700" y="324" font-size="15" fill="#1a1a1a">and the dates, on 29 December 2026.</text>
+  <text x="700" y="368" font-size="17" font-weight="700" fill="#1a1a1a">Not checked by this page</text>
+  <text x="700" y="394" font-size="15" fill="#1a1a1a">Whether Example Academy has withdrawn it.</text>
+  <text x="700" y="438" font-size="17" font-weight="700" fill="#1a1a1a">Check it yourself</text>
+  <text x="700" y="464" font-size="15" fill="#0b4fa8" text-decoration="underline">Download the credential (JSON, 4 KB)</text>
+  <text x="700" y="486" font-size="15" fill="#1a1a1a">then open it in any verifier you trust.</text>
+  <text x="700" y="508" font-size="15" fill="#1a1a1a">SHA-256: 9f2c41…e07a</text>
+  <text x="700" y="546" font-size="15" fill="#0b4fa8" text-decoration="underline">How checking works</text>
+  <line x1="200" y1="660" x2="1100" y2="660" stroke="#767676"/>
+  <text x="200" y="696" font-size="14" fill="#595959">Permanent name: https://iriref.org/p/sam · No cookies, no scripts needed.</text>
+  <text x="820" y="696" font-size="14" fill="#1a1a1a">Theme</text>
+  <rect x="870" y="676" width="130" height="30" fill="#ffffff" stroke="#767676" rx="3"/>
+  <text x="882" y="696" font-size="14" fill="#1a1a1a">Light ▾</text>
+  <rect x="1010" y="676" width="80" height="30" fill="#f2f2f2" stroke="#767676" rx="3"/>
+  <text x="1050" y="696" font-size="14" fill="#1a1a1a" text-anchor="middle">Apply</text>
+</svg>

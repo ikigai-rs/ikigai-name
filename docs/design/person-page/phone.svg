@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 1010" width="360" height="1010" role="img" aria-labelledby="t d" font-family="system-ui, sans-serif">
+  <title id="t">The person page at phone width, 360 CSS pixels, light theme</title>
+  <desc id="d">One column. A round picture, the name as the main heading, a short text, a list of links shown by their addresses, a credential section that says what the credential says, what was checked and when, what was not checked, and how to check it yourself, then a footer with the permanent name and a theme chooser with an Apply button.</desc>
+  <rect width="360" height="1010" fill="#ffffff"/>
+  <rect x="0.5" y="0.5" width="359" height="1009" fill="none" stroke="#767676"/>
+  <circle cx="180" cy="70" r="44" fill="#f2f2f2" stroke="#767676"/>
+  <text x="180" y="74" font-size="11" fill="#595959" text-anchor="middle">picture</text>
+  <text x="180" y="140" font-size="26" font-weight="700" fill="#1a1a1a" text-anchor="middle">Sam Rivera</text>
+  <text x="180" y="162" font-size="13" fill="#595959" text-anchor="middle">h1 · alt: "Sam Rivera, smiling, outdoors"</text>
+  <text x="20" y="200" font-size="18" font-weight="700" fill="#1a1a1a">About</text>
+  <text x="20" y="224" font-size="15" fill="#1a1a1a">I build tools for libraries and archives,</text>
+  <text x="20" y="244" font-size="15" fill="#1a1a1a">and teach linked data to people who</text>
+  <text x="20" y="264" font-size="15" fill="#1a1a1a">catalog things for a living.</text>
+  <text x="20" y="304" font-size="18" font-weight="700" fill="#1a1a1a">Links</text>
+  <text x="20" y="330" font-size="15" fill="#0b4fa8" text-decoration="underline">github.com/samrivera</text>
+  <text x="20" y="358" font-size="15" fill="#0b4fa8" text-decoration="underline">orcid.org/0000-0002-1825-0097</text>
+  <text x="20" y="386" font-size="15" fill="#0b4fa8" text-decoration="underline">social.example/@sam</text>
+  <text x="20" y="426" font-size="18" font-weight="700" fill="#1a1a1a">Credential</text>
+  <rect x="20" y="440" width="320" height="420" fill="none" stroke="#767676" rx="4"/>
+  <text x="36" y="468" font-size="16" font-weight="700" fill="#1a1a1a">What it says</text>
+  <text x="36" y="492" font-size="14" fill="#1a1a1a">Linked Data Foundations, 2026.1</text>
+  <text x="36" y="512" font-size="14" fill="#1a1a1a">Issued by Example Academy</text>
+  <text x="36" y="532" font-size="14" fill="#1a1a1a">to this name, on 3 December 2026</text>
+  <text x="36" y="552" font-size="14" fill="#595959">Self-paced exercises; not an exam.</text>
+  <text x="36" y="586" font-size="16" font-weight="700" fill="#1a1a1a">What was checked</text>
+  <text x="36" y="610" font-size="14" fill="#1a1a1a">This server checked the signature</text>
+  <text x="36" y="630" font-size="14" fill="#1a1a1a">and the dates on 29 December 2026.</text>
+  <text x="36" y="664" font-size="16" font-weight="700" fill="#1a1a1a">Not checked by this page</text>
+  <text x="36" y="688" font-size="14" fill="#1a1a1a">Whether Example Academy has</text>
+  <text x="36" y="708" font-size="14" fill="#1a1a1a">withdrawn it.</text>
+  <text x="36" y="742" font-size="16" font-weight="700" fill="#1a1a1a">Check it yourself</text>
+  <text x="36" y="766" font-size="14" fill="#0b4fa8" text-decoration="underline">Download the credential (JSON, 4 KB)</text>
+  <text x="36" y="788" font-size="14" fill="#1a1a1a">then open it in any verifier you</text>
+  <text x="36" y="808" font-size="14" fill="#1a1a1a">trust. SHA-256: 9f2c41…e07a</text>
+  <text x="36" y="840" font-size="14" fill="#0b4fa8" text-decoration="underline">How checking works</text>
+  <line x1="20" y1="890" x2="340" y2="890" stroke="#767676"/>
+  <text x="20" y="916" font-size="13" fill="#595959">Permanent name: https://iriref.org/p/sam</text>
+  <text x="20" y="944" font-size="13" fill="#1a1a1a">Theme</text>
+  <rect x="70" y="928" width="120" height="28" fill="#ffffff" stroke="#767676" rx="3"/>
+  <text x="80" y="947" font-size="13" fill="#1a1a1a">Light ▾</text>
+  <rect x="200" y="928" width="70" height="28" fill="#f2f2f2" stroke="#767676" rx="3"/>
+  <text x="235" y="947" font-size="13" fill="#1a1a1a" text-anchor="middle">Apply</text>
+  <text x="20" y="988" font-size="13" fill="#595959">No cookies, no scripts needed.</text>
+</svg>
