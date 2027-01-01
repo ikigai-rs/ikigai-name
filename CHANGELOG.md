@@ -2,6 +2,10 @@
 
 ## Unreleased (0.11.0)
 
+- **Console restart waits briefly for its folder** (ledger #5600). Opening a store retries a
+  busy lock for up to 100 ms, allowing a child between fork and exec to release an inherited
+  descriptor. A second console still receives the same refusal when the lock stays held.
+
 - **Move a domain to another server** (ledger #5477). The console's History page and
   `urn:name:domain:name:{host}:export` now return a repeatable tar archive with the domain's
   registry, tables, documents, state and change history. An unreadable table or document
