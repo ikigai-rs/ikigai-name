@@ -19,6 +19,8 @@ p.on("console", (m) => m.type() === "error" && errs.push(m.text()));
 p.on("pageerror", (e) => errs.push(String(e)));
 const D = "/domain/name/id.bosatsu.net";
 async function reflow(page, what) {
+  // A click returns before the next page has its stylesheet, and an unstyled page is wider.
+  await page.waitForLoadState();
   const desktop = page.viewportSize();
   // A constructed stylesheet also works in the context with script disabled.
   const font = await page.evaluateHandle(() => {
