@@ -174,14 +174,14 @@ pub fn store_files() -> AsyncFnEndpoint {
             if inv.request.verb != Verb::Sink {
                 return inv.source(&iri).await;
             }
+            let expected = inv.optional_str("if-match")?;
             let _one_writer = writing.lock().await;
             let current = match inv.source(&iri).await {
                 Ok(current) => Some(current.content_id().to_string()),
                 Err(Error::NotFound(_)) => None,
                 Err(e) => return Err(e),
             };
-            let expected = inv.inline_str("if-match").ok().map(str::to_string);
-            if current != expected {
+            if current.as_deref() != expected {
                 return Err(Error::Conflict(format!(
                     "name: {file} changed since it was read; read it again"
                 )));

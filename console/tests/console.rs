@@ -3549,3 +3549,30 @@ fn a_folder_reopens_while_programs_are_starting() {
     thread.join().unwrap();
     assert_eq!(failures, 0, "refused, of {ROUNDS} reopenings");
 }
+
+#[tokio::test]
+async fn an_unreadable_dns_principal_is_refused() {
+    let dir = dir();
+    let (_, kernel) = over(&dir);
+    let cap = owner(HOST);
+    for target in [domain(HOST, ":setup"), format!("{}{HOST}", data::ADDRESS)] {
+        for args in [&[][..], &[("principal", "operator")]] {
+            ask(&kernel, &cap, Verb::Source, &target, args)
+                .await
+                .unwrap();
+        }
+        for value in [
+            ArgRef::Inline(vec![0xff]),
+            ArgRef::Reference(Iri::parse("urn:test:person").unwrap()),
+            ArgRef::Content(ikigai_core::ContentId::of(b"person")),
+        ] {
+            let request = Request::new(Verb::Source, Iri::parse(&target).unwrap())
+                .with_arg("principal", value);
+            let result = kernel.issue(request, &cap).await;
+            assert!(
+                matches!(&result, Err(Error::InvalidArgument { name, .. }) if name == "principal"),
+                "{target}: {result:?}"
+            );
+        }
+    }
+}

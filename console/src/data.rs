@@ -1170,15 +1170,14 @@ impl Dns {
 }
 
 /// Who the door says is asking: the person at this machine, or a client over QUIC.
-fn person(inv: &Invocation<'_>) -> String {
+fn person(inv: &Invocation<'_>) -> Result<String, Error> {
     if let Some(named) = inv.capability.principal() {
-        return named.to_string();
+        return Ok(named.to_string());
     }
-    inv.optional_str("principal")
-        .ok()
-        .flatten()
+    Ok(inv
+        .optional_str("principal")?
         .unwrap_or("unknown")
-        .to_string()
+        .to_string())
 }
 
 /// How a check came out, in one word a page turns into a sentence.
@@ -1205,7 +1204,7 @@ fn setup(store: Arc<Store>, resolver: String, dns: Arc<Dns>) -> AsyncFnEndpoint 
                 }
                 inv.depends_on(DOMAIN);
                 let domain = store.domain(&host)?;
-                let who = person(inv);
+                let who = person(inv)?;
                 let proofs = dns.proofs.as_ref().map_err(|()| {
                     Error::Endpoint(
                         "the console's proof key cannot be read: the operator's log says why"
@@ -1365,7 +1364,7 @@ fn address(dns: Arc<Dns>) -> AsyncFnEndpoint {
                 }
                 let names = [(host.clone(), Ask::Points)];
                 let found: Records = dns
-                    .ask(&person(inv), &host, &names)
+                    .ask(&person(inv)?, &host, &names)
                     .await
                     .map_err(|wait| {
                         Error::Unavailable(format!(

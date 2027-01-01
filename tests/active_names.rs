@@ -68,8 +68,10 @@ impl Store {
             let mut docs = store.docs.lock().unwrap();
             if inv.request.verb == Verb::Sink {
                 let current = docs.get(&key).map(|doc| json(doc).content_id().to_string());
-                let expected = inv.inline_str("if-match").ok().map(str::to_string);
-                if current != expected || store.conflict_once.swap(false, Ordering::SeqCst) {
+                let expected = inv.optional_str("if-match")?;
+                if current.as_deref() != expected
+                    || store.conflict_once.swap(false, Ordering::SeqCst)
+                {
                     return Err(Error::Conflict(format!("{iri} changed")));
                 }
                 store.writes.fetch_add(1, Ordering::SeqCst);
@@ -1432,5 +1434,34 @@ fn a_table_counts_a_row_as_resolved_and_a_retired_or_unheld_name_as_a_miss() {
             "2\n",
             "stored {stored}: the retired row and the unheld name, not the row"
         );
+    }
+}
+
+#[path = "support/optional.rs"]
+mod optional;
+
+#[test]
+fn unreadable_count_and_report_formats_are_refused() {
+    let w = World::new();
+    for target in [
+        "urn:name:stat:namespace:acme:period:2026-11".to_string(),
+        partition_target("miss", "acme", "2026-11"),
+        rule_target("acme", "old%2F%7Bx%7D", "2026-11"),
+        "urn:name:monthly-report:period:2026-11".to_string(),
+    ] {
+        let request = Request::new(Verb::Source, iri(&target));
+        let plain = w.read(&target, &Capability::root()).unwrap();
+        assert_eq!(plain.repr_type.media_type, "text/plain");
+        let turtle = request
+            .clone()
+            .with_arg("as", ArgRef::Inline(b"text/turtle".to_vec()));
+        assert_eq!(
+            block_on(w.kernel.issue(turtle, &Capability::root()))
+                .unwrap()
+                .repr_type
+                .media_type,
+            "text/turtle"
+        );
+        optional::refuses_unreadable(&w.kernel, request, "as");
     }
 }

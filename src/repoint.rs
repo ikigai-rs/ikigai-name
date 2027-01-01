@@ -147,26 +147,29 @@ fn refusal(e: delegation::DelegationError) -> Error {
     }
 }
 
-async fn log_bytes(inv: &Invocation<'_>) -> Result<Vec<u8>> {
-    let bytes = if let Ok(from) = inv.inline_str("from") {
+/// Keep the selected input's name for size and JSON refusals.
+async fn log_bytes(inv: &Invocation<'_>) -> Result<(&'static str, Vec<u8>)> {
+    let (field, bytes) = if let Some(from) = inv.optional_str("from")? {
         let iri = Iri::parse(from.trim()).map_err(|e| invalid("from", e.to_string()))?;
-        inv.source(&iri).await?.bytes.to_vec()
+        ("from", inv.source(&iri).await?.bytes)
+    } else if let Some(log) = inv.optional_arg("log")? {
+        ("log", log.to_vec())
     } else {
-        inv.inline_arg("log")
-            .or_else(|_| inv.inline_arg("content"))
-            .map_err(|_| Error::MissingArgument("log".into()))?
-            .to_vec()
+        let content = inv
+            .optional_arg("content")?
+            .ok_or_else(|| Error::MissingArgument("log".into()))?;
+        ("content", content.to_vec())
     };
     if bytes.len() > MAX_LOG_BYTES {
         return Err(invalid(
-            "log",
+            field,
             format!(
                 "name: the log is {} bytes, over the bound of {MAX_LOG_BYTES}",
                 bytes.len()
             ),
         ));
     }
-    Ok(bytes)
+    Ok((field, bytes))
 }
 
 /// `urn:name:repoint` with the default [`RateLimit`].
@@ -211,13 +214,13 @@ pub fn repoint_limited(limit: RateLimit) -> AsyncFnEndpoint {
                     ),
                 });
             }
-            let bytes = log_bytes(inv).await?;
+            let (field, bytes) = log_bytes(inv).await?;
             let not_a_list =
-                |e: serde_json::Error| invalid("log", format!("name: the log is not a JSON list of records: {e}"));
+                |e: serde_json::Error| invalid(field, format!("name: the log is not a JSON list of records: {e}"));
             let records: Vec<serde_json::Value> = serde_json::from_slice(&bytes).map_err(not_a_list)?;
             if records.len() > MAX_RECORDS {
                 return Err(invalid(
-                    "log",
+                    field,
                     format!(
                         "name: the log has {} records, over the bound of {MAX_RECORDS}",
                         records.len()
@@ -490,6 +493,41 @@ mod tests {
         };
         assert_eq!(table.as_deref(), Some("urn:test:names"));
         assert_eq!(*names, crate::registry::Names::Exact);
+    }
+
+    #[test]
+    fn unreadable_log_inputs_do_not_select_a_fallback_or_move_the_head() {
+        let store = Store::with_pin();
+        let good = json(&log(&["https://new.example/"]));
+        for (field, bad) in [
+            ("from", ArgRef::Inline(vec![0xff])),
+            ("log", ArgRef::Inline(vec![0xff])),
+            ("content", ArgRef::Inline(vec![0xff])),
+            ("from", ArgRef::Content(ikigai_core::ContentId::of(b"from"))),
+            ("log", ArgRef::Content(ikigai_core::ContentId::of(b"log"))),
+            (
+                "content",
+                ArgRef::Content(ikigai_core::ContentId::of(b"content")),
+            ),
+        ] {
+            let request = Request::new(Verb::Sink, Iri::parse(REPOINT_IRI).unwrap())
+                .with_arg("namespace", ArgRef::Inline(b"acme".to_vec()))
+                .with_arg("content", ArgRef::Inline(good.as_bytes().to_vec()))
+                .with_arg(field, bad);
+            let result = block_on(kernel(&store).issue(request, &nobody()));
+            assert!(
+                matches!(&result, Err(Error::InvalidArgument { name, .. }) if name == field),
+                "{field}: {result:?}"
+            );
+            assert_eq!(store.read().namespaces[0].head, None);
+        }
+        call(
+            &kernel(&store),
+            REPOINT_IRI,
+            &[("namespace", "acme"), ("content", &good)],
+        )
+        .unwrap();
+        assert!(store.read().namespaces[0].head.is_some());
     }
 
     #[test]

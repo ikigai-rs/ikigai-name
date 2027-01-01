@@ -1094,3 +1094,57 @@ fn exists_on_a_row_is_a_read() {
     assert!(matches!(missing, Error::NotFound(_)), "{missing:?}");
     ask("urn:name:namespace:prefix:exact:name").unwrap();
 }
+
+#[path = "support/optional.rs"]
+mod optional;
+
+#[test]
+fn unreadable_drop_instructions_are_distinct_from_omissions() {
+    let w = world();
+    let request = Request::new(Verb::Sink, Iri::parse("urn:name:admin").unwrap())
+        .with_arg("prefix", ArgRef::Inline(b"exact".to_vec()))
+        .with_arg("strategy", ArgRef::Inline(b"mirror".to_vec()))
+        .with_arg(
+            "origin",
+            ArgRef::Inline(b"https://mirror.example/".to_vec()),
+        )
+        .with_arg("table", ArgRef::Inline(vec![]))
+        .with_arg("names", ArgRef::Inline(b"any".to_vec()));
+    for field in ["strategy", "table", "names"] {
+        optional::refuses_unreadable(&w.kernel, request.clone(), field);
+        assert_eq!(*w.registry.read().unwrap(), REGISTRY);
+    }
+}
+
+#[test]
+fn changing_strategy_requires_explicit_drop_values() {
+    let w = world();
+    let owner = Capability::scoped([admin_scope("exact")]);
+    let change = |table: &str, names: &str| {
+        sink(
+            &w,
+            "urn:name:admin",
+            &[
+                ("prefix", "exact"),
+                ("strategy", "mirror"),
+                ("origin", "https://mirror.example/"),
+                ("table", table),
+                ("names", names),
+            ],
+            &owner,
+        )
+    };
+    for (table, names, field) in [
+        ("urn:test:exact-names", "any", "table"),
+        ("", "typo", "names"),
+        ("", "exact", "names"),
+    ] {
+        let result = change(table, names);
+        assert!(
+            matches!(&result, Err(Error::InvalidArgument {name, ..}) if name == field),
+            "{field}: {result:?}"
+        );
+        assert_eq!(*w.registry.read().unwrap(), REGISTRY);
+    }
+    assert_eq!(change("", "any").unwrap(), "updated exact\n");
+}

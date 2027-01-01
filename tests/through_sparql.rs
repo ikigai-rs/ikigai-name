@@ -52,6 +52,10 @@ fn kernel() -> Kernel {
     let space = ikigai_sparql::space()
         .bind(Exact::new("urn:name:docs"), ikigai_name::docs())
         .bind(Exact::new("urn:name:document"), ikigai_name::document())
+        .bind(
+            ikigai_core::UriTemplate::parse(ikigai_name::DOC_TEMPLATE).unwrap(),
+            ikigai_name::doc(),
+        )
         .bind(Exact::new("urn:test:vocab"), serving("text/turtle", VOCAB))
         .bind(
             Exact::new("urn:name:registry-source"),
@@ -323,4 +327,56 @@ fn a_volatile_source_still_makes_the_page_volatile() {
         ikigai_core::Expiry::Always,
         "the meet with a volatile dependency must win"
     );
+}
+
+#[path = "support/optional.rs"]
+mod optional;
+
+#[test]
+fn unreadable_page_options_are_refused() {
+    let kernel = kernel();
+    let docs = Request::new(Verb::Source, Iri::parse("urn:name:docs").unwrap())
+        .with_arg("prefix", ArgRef::Inline(b"resmud".to_vec()));
+    let document = Request::new(Verb::Source, Iri::parse("urn:name:document").unwrap())
+        .with_arg("path", ArgRef::Inline(b"resmud".to_vec()))
+        .with_arg("as", ArgRef::Inline(b"text/html".to_vec()));
+    let bound = Request::new(Verb::Source, Iri::parse("urn:name:doc:resmud").unwrap())
+        .with_arg("as", ArgRef::Inline(b"text/html".to_vec()));
+    for request in [&document, &bound] {
+        optional::refuses_unreadable(&kernel, request.clone(), "as");
+    }
+    optional::refuses_unreadable(&kernel, docs.clone(), "view");
+    for request in [docs, document, bound] {
+        for field in ["theme", "term"] {
+            optional::refuses_unreadable(&kernel, request.clone(), field);
+        }
+    }
+}
+
+#[test]
+fn unreadable_style_theme_is_refused() {
+    let kernel = Kernel::new(Arc::new(ikigai_name::space()));
+    let request = Request::new(Verb::Source, Iri::parse("urn:name:style").unwrap());
+    let auto = block_on(kernel.issue(request.clone(), &Capability::root())).unwrap();
+    assert_eq!(auto.bytes, style("auto").as_bytes());
+    optional::refuses_unreadable(&kernel, request, "theme");
+}
+
+#[test]
+fn an_invalid_theme_names_the_choices() {
+    for theme in ["", "chartreuse"] {
+        let style = Kernel::new(Arc::new(ikigai_name::space()));
+        let request = Request::new(Verb::Source, Iri::parse("urn:name:style").unwrap())
+            .with_arg("theme", ArgRef::Inline(theme.as_bytes().to_vec()));
+        for result in [
+            get(&[("prefix", "resmud"), ("theme", theme)]).map(|_| ()),
+            document(&[("path", "resmud"), ("as", "text/html"), ("theme", theme)]).map(|_| ()),
+            block_on(style.issue(request, &Capability::root())).map(|_| ()),
+        ] {
+            assert!(
+                matches!(&result, Err(ikigai_core::Error::InvalidArgument { name, detail }) if name == "theme" && detail.contains("auto") && detail.contains("contrast")),
+                "{result:?}"
+            );
+        }
+    }
 }

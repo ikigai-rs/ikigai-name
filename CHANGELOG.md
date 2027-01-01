@@ -2,6 +2,11 @@
 
 ## Unreleased (0.11.0)
 
+- **Invalid optional arguments are refused** (ledger #4383). Callers that previously
+  received a default for an invalid value now get a refusal naming the argument.
+  Omit the argument to use its default. An unreadable `if-match` cannot create or
+  replace a stored count or repository copy. No stored data needs to change.
+
 - **Console forms fit on narrow screens** (ledger #5566). At 320 CSS pixels, long domain
   names wrap and the redirect chooser fits the form. Shorter choices keep the status codes,
   with the details in the hint below.
