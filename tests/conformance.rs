@@ -1665,6 +1665,169 @@ fn required_inputs_are_required() {
     );
 }
 
+#[test]
+fn a_retired_prefix_refuses_updates_and_claims_without_writing() {
+    let w = world(true);
+    let owner = owner_of("acme");
+    issue(
+        &w.kernel,
+        request(Verb::Delete, ADMIN_IRI, &[("prefix", "acme")]),
+        &owner,
+    )
+    .unwrap();
+    let retired = w.writes();
+    let args = [
+        ("prefix", "acme"),
+        ("strategy", "mirror"),
+        ("origin", "https://new.example/"),
+    ];
+    let err = issue(&w.kernel, request(Verb::Sink, ADMIN_IRI, &args), &owner)
+        .expect_err("an ordinary update must not revive acme");
+    let message = err.to_string();
+    assert_eq!(message.lines().count(), 1);
+    assert!(!message.contains("since"), "no clock: {message}");
+    for word in [
+        "acme",
+        "retired",
+        "Nothing was written",
+        "strategy=undo",
+        "if-match",
+    ] {
+        assert!(message.contains(word), "{message}");
+    }
+    let err = issue(
+        &w.kernel,
+        request(Verb::Sink, CLAIM_IRI, &args),
+        &claimant(),
+    )
+    .unwrap_err();
+    assert!(matches!(err, Error::Denied(_)), "{err:?}");
+    assert_eq!(w.writes(), retired);
+}
+
+#[test]
+fn undo_restores_only_the_previous_entry_at_the_retired_version() {
+    let w = world(true);
+    let kernel = Kernel::new(Arc::clone(&w.root))
+        .with_clock(Arc::new(ikigai_core::FixedClock::at(1_798_761_600_000)));
+    let owner = owner_of("pinned");
+    let version = || {
+        issue(&kernel, request(Verb::Source, REGISTRY_IRI, &[]), &owner)
+            .unwrap()
+            .content_id()
+            .to_string()
+    };
+    let admin =
+        |args: &[(&str, &str)]| issue(&kernel, request(Verb::Sink, ADMIN_IRI, args), &owner);
+    let before = w.stored();
+    let stale = version();
+    let prefix = ("prefix", "pinned");
+    let undo = ("strategy", "undo");
+    let change = [
+        prefix,
+        ("strategy", "redirect"),
+        ("target", "https://new.example/"),
+    ];
+    for reason in ["mistake", "again"] {
+        issue(
+            &kernel,
+            request(Verb::Delete, ADMIN_IRI, &[prefix, ("reason", reason)]),
+            &owner,
+        )
+        .unwrap();
+    }
+    let token = version();
+    let current = ("if-match", token.as_str());
+    let message = admin(&change).unwrap_err().to_string();
+    assert!(
+        message.contains("retired since 2027-01-01T00:00:00Z"),
+        "{message}"
+    );
+    assert!(matches!(admin(&[prefix, undo]), Err(Error::Conflict(_))));
+    assert!(matches!(
+        admin(&[prefix, undo, ("if-match", &stale)]),
+        Err(Error::Conflict(_))
+    ));
+    assert!(matches!(
+        admin(&[prefix, undo, current, change[2]]),
+        Err(Error::InvalidArgument { .. })
+    ));
+    let restore = [prefix, undo, current];
+    assert!(matches!(
+        issue(
+            &kernel,
+            request(Verb::Sink, ADMIN_IRI, &restore),
+            &owner_of("other")
+        ),
+        Err(Error::Denied(_))
+    ));
+    // Even an identical tombstone in a different tenant has no such history.
+    let other_tenant = Capability::scoped([
+        admin_scope("pinned"),
+        ikigai_name::tenant::tenant_scope("other.example").unwrap(),
+    ]);
+    let err = issue(
+        &kernel,
+        request(Verb::Sink, ADMIN_IRI, &restore),
+        &other_tenant,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("no previous entry"), "{err}");
+    assert_eq!(w.writes().len(), 1);
+    admin(&restore).unwrap();
+    assert_eq!(w.stored(), before, "restore even the pinned recovery key");
+    assert!(matches!(admin(&restore), Err(Error::Conflict(_))));
+    let mut stale_change = change.to_vec();
+    stale_change.push(current);
+    assert!(matches!(admin(&stale_change), Err(Error::Conflict(_))));
+    admin(&change).unwrap();
+    assert!(matches!(&w.stored().lookup("pinned").unwrap().strategy,
+        Strategy::Redirect {target, ..} if target == change[2].1));
+    assert_eq!(w.writes().len(), 3);
+}
+
+#[test]
+fn a_retirement_without_history_cannot_be_replaced_by_a_new_answer() {
+    let w = world(false);
+    let prefix = ("prefix", "acme");
+    let owner = owner_of("acme");
+    issue(
+        &w.kernel,
+        request(Verb::Delete, ADMIN_IRI, &[prefix]),
+        &owner,
+    )
+    .unwrap();
+    // An older registry, loaded by an endpoint that never saw the previous answer.
+    let fresh = world(false);
+    *fresh.registry.write().unwrap() = w.writes().pop().unwrap();
+    let token = issue(
+        &fresh.kernel,
+        request(Verb::Source, REGISTRY_IRI, &[]),
+        &owner,
+    )
+    .unwrap()
+    .content_id()
+    .to_string();
+    for strategy in ["undo", "mirror"] {
+        let err = issue(
+            &fresh.kernel,
+            request(
+                Verb::Sink,
+                ADMIN_IRI,
+                &[prefix, ("strategy", strategy), ("if-match", &token)],
+            ),
+            &owner,
+        )
+        .unwrap_err();
+        let message = err.to_string();
+        assert!(
+            message.contains("retired") && message.contains("history"),
+            "{message}"
+        );
+    }
+    assert!(fresh.writes().is_empty());
+}
+
 /// conformance 0.8.0's REQUIRED over the mutating verbs too
 /// (`Suite::required_on_mutating`), safe here because the registry is a fixture
 /// store and every firing is read back from its write log. The walk drops each
@@ -2168,6 +2331,7 @@ fn the_manifold_states_the_contract() {
                 ("prefix", true),
                 ("content", false),
                 ("strategy", true),
+                ("if-match", false),
                 ("source", false),
                 ("target", false),
                 ("status", false),
@@ -2316,7 +2480,7 @@ fn the_manifold_states_the_contract() {
     );
     assert_eq!(
         strategy(ADMIN_IRI, Verb::Sink),
-        ["hosted", "redirect", "mirror", "content"]
+        ["hosted", "redirect", "mirror", "content", "undo"]
     );
 }
 

@@ -462,6 +462,12 @@ pub(crate) fn epoch_days(text: &str) -> Option<i64> {
     Some(era * 146_097 + day_of_era - 719_468)
 }
 
+/// The current instant in UTC, on a kernel with a clock.
+pub(crate) fn now_utc(inv: &Invocation<'_>) -> Option<String> {
+    let seconds = i64::try_from(inv.now()?.as_millis() / 1_000).ok()?;
+    format_utc(seconds)
+}
+
 /// An instant as `YYYY-MM-DDTHH:MM:SSZ`, or `None` outside the years 0001 to 9999,
 /// which an offset can reach from a date at either end.
 ///

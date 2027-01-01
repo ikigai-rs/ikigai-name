@@ -72,7 +72,10 @@ The names console is a program of its own and has its own statement:
   appears once in an object`, `it is 40 bytes, over this host's 32-byte ceiling (raise
   limits.max_table_bytes in the registry)`, or `it cannot be read: <the read's refusal>`.
   A control character in a quoted name is written escaped (`"a\nb"`), so a refusal is
-  always one line. An update through `urn:name:admin` that would drop a table or `names:
+  always one line. A refused update to a retired namespace names the prefix, gives the UTC
+  retirement time when known, and explains how to undo it with `strategy=undo` and `if-match`
+  or recover the entry from history.
+  An update through `urn:name:admin` that would drop a table or `names:
   exact` is refused, naming the field and the table, saying that nothing was written, and
   giving the ways on (`Send table=<iri> to keep it, or table= with no value to drop
   it`; for a change to another strategy, `A hosted namespace has no table: send table=
