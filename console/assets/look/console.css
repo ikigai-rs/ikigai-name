@@ -3,5 +3,9 @@
 .bar { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 1.5rem; }
 .brand { color: var(--fg); font-weight: 700; font-size: 1.25rem; text-decoration: none; }
 main .ui-table { width: 100%; }
-main td, main th { overflow-wrap: anywhere; }
+main { overflow-wrap: anywhere; }
 main tr > :first-child { min-width: 6rem; }
+
+/* Let the field's grid shrink below a control's intrinsic width. */
+.ui-field { grid-template-columns: minmax(0, 1fr); }
+input, select, textarea, button { box-sizing: border-box; min-width: 0; max-width: 100%; }

@@ -66,14 +66,11 @@ pub const MAX_ASKED: usize = 100;
 pub const DEFAULT_STATUS: u16 = 303;
 /// The statuses a name may answer with, and what each means to someone choosing.
 pub const STATUSES: [(u16, &str); 5] = [
-    (303, "Usual: the page is about the thing named (303)"),
-    (302, "It is here for now (302)"),
-    (
-        307,
-        "It is here for now, and a form post stays a post (307)",
-    ),
-    (301, "It moved for good, and browsers may remember it (301)"),
-    (308, "It moved for good, and a form post stays a post (308)"),
+    (303, "303 Descriptive page"),
+    (302, "302 Temporary"),
+    (307, "307 Temporary, keep POST"),
+    (301, "301 Permanent"),
+    (308, "308 Permanent, keep POST"),
 ];
 
 /// What a name answers.

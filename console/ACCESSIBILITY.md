@@ -9,7 +9,7 @@ report a barrier. It is not a conformance claim.
 | Status | Evaluation in progress. No conformance claim. |
 | Owner | the maintainers of this repository |
 | Report a barrier | [a GitHub issue](https://github.com/ikigai-rs/ikigai-name/issues/new?labels=accessibility) with the `accessibility` label |
-| Last reviewed | 2026-12-31 |
+| Last reviewed | 2027-01-01 |
 
 ## What people read
 
@@ -46,16 +46,17 @@ report a barrier. It is not a conformance claim.
 - State is said in words, never by color alone, and a refusal is a sentence, not a code.
 - Colors are ikigai-ui's fifteen tokens. A look whose text or control borders fall below the WCAG
   contrast floor is refused at the start. Light, dark and high contrast.
-- Pages wrap at 375 CSS pixels and never scroll sideways.
+- Pages and forms fit at 320 CSS pixels without sideways scrolling. The redirect choices use
+  short labels. The hint below them explains the default, permanent moves and form posts.
 - Pictures are decoration and have empty alternative text.
 
 ## How it is checked
 
 | Check | Result | Evidence |
 |---|---|---|
-| axe-core, every page, light | Pass | `console/tests/browser/console.mjs`, axe-core 4.13.0, Playwright 1.64.0, Chromium, 2026-12-31 |
+| axe-core, every page, light | Pass | `console/tests/browser/console.mjs`, axe-core 4.13.0, Playwright 1.64.0, Chromium 156.0.8078.4, 2027-01-01 UTC |
 | axe-core, one domain, dark and high contrast | Pass | the same run |
-| No sideways scroll at 375 px, in a wide font | Fail | The same run, History, domains, trial and setup fit. The status chooser on the names and single-name pages extends 140 px past the viewport. |
+| Reflow at 320 and 375 CSS px in Verdana (WCAG 1.4.10) | Pass | `tests/browser/console.mjs`, same run. All 26 states at each width, including the refused form, late save and 404, fit without sideways scrolling in the page, forms or fields. Controls fit their containers and selects fit their longest option. |
 | Download from History with Tab and Enter | Pass | `tests/browser/console.mjs`, same run in Chromium 156.0.8078.4 |
 | A refusal names the unreadable file and a next step | Pass | `tests/console.rs`, `an_unreadable_table_or_document_refuses_the_whole_export_by_name` |
 | Add a domain and change a name with script off | Pass | the same run |
@@ -66,7 +67,7 @@ report a barrier. It is not a conformance claim.
 | The setup page says each state in words | Pass | `tests/dns.rs`: missing, wrong, not known yet, set up, and asked too often |
 | Hidden characters in a DNS answer are shown, and each value is quoted | Pass | `dns::tests::hidden_characters_are_shown_as_marks`; `tests/dns.rs`, `the_proof_is_compared_exactly_after_forty_other_records` |
 | The setup page says what to do in each state, in words | Pass | `tests/dns.rs`: `a_failed_question_is_not_known_never_missing`, `a_txt_record_reached_through_a_cname_is_not_accepted`, `a_name_too_long_for_its_proof_is_said_so_and_never_asked`, `a_failed_soa_question_leaves_the_top_not_known_and_shows_both_choices` |
-| axe-core on the setup page | Pass | `tests/browser/console.mjs`, same run on 2026-12-31 |
+| axe-core on the setup page | Pass | `tests/browser/console.mjs`, same run on 2027-01-01 UTC |
 | Keyboard only, every task | Blocked | no person has done it yet |
 | VoiceOver, NVDA, Orca | Blocked | no person has used a screen reader on it yet |
 | 200% text and 400% zoom | Blocked | no person has done it yet |

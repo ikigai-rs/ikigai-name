@@ -2,6 +2,10 @@
 
 ## Unreleased (0.11.0)
 
+- **Console forms fit on narrow screens** (ledger #5566). At 320 CSS pixels, long domain
+  names wrap and the redirect chooser fits the form. Shorter choices keep the status codes,
+  with the details in the hint below.
+
 - **Console restart waits briefly for its folder** (ledger #5600). Opening a store retries a
   busy lock for up to half a second, allowing a child between fork and exec to release an inherited
   descriptor. A second console still receives the same refusal when the lock stays held.
