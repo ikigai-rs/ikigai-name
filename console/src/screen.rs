@@ -156,7 +156,11 @@ fn status_choice(chosen: u64) -> Node {
         ("name", "status"),
         ("label", "How it answers"),
         ("value", chosen.as_str()),
-        ("description", "Keep 303 unless you know you want another."),
+        (
+            "description",
+            "Use 303 for a page about the thing named. Browsers may remember a permanent move. \
+             With 307 or 308, a form sent by POST stays a POST.",
+        ),
     ];
     node("choice", &given, options)
 }
